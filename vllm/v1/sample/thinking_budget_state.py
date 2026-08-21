@@ -99,17 +99,23 @@ class ThinkingBudgetStateHolder:
                 self._state.pop(index, None)
 
         for i1, i2, direction in batch_update.moved:
-            if direction == MoveDirectionality.SWAP:
-                state1 = self._state.get(i1)
-                state2 = self._state.get(i2)
-                if state1 is not None:
-                    self._state[i2] = state1
-                if state2 is not None:
-                    self._state[i1] = state2
-            else:
-                state = self._state.pop(i1, None)
-                if state is not None:
-                    self._state[i2] = state
+            # Pop BOTH endpoints first (canonical BatchUpdate semantics —
+            # "added or moved requests may replace existing requests with the
+            # same index"; see the builtin logits processors). The previous
+            # get/conditional-write version left stale state behind: a
+            # unidirectional move onto an index whose old request had budget
+            # state kept that dead state alive, and a swap where only one
+            # side had state duplicated it at both indices. Under continuous
+            # batching churn the stale entry is then applied to whatever
+            # request later occupies that row, so its think_count is computed
+            # from another request's output and budget enforcement fires
+            # late or never (sporadic, concurrency-dependent).
+            state1 = self._state.pop(i1, None)
+            state2 = self._state.pop(i2, None)
+            if state1 is not None:
+                self._state[i2] = state1
+            if direction == MoveDirectionality.SWAP and state2 is not None:
+                self._state[i1] = state2
 
     def update_state(
         self,
@@ -145,6 +151,7 @@ class ThinkingBudgetStateHolder:
                 state["spec_token_ids"] = []
             state["in_spec_mode"] = self.in_spec_mode
             state["force_index"] = []
+            state["force_base"] = None
             self._update_think_state(state)
 
     def apply_to_logits(
@@ -219,6 +226,7 @@ class ThinkingBudgetStateHolder:
             "prev_output_length": 0,
             "spec_token_ids": [],
             "force_index": [],
+            "force_base": None,
             "start_thinking": start_thinking,
             "end_thinking": -1,
             "in_spec_mode": False,
@@ -349,21 +357,9 @@ class ThinkingBudgetStateHolder:
             )
         else:
             absolute_end_pos = state["end_thinking"]
-        # Update state based on recent sequences
-        # This is the case where we are in end mode, but the rejection sampler
-        # rejected a token before the end token,
-        # so we need to go back to think mode and wait for the next end token
-        # eg with 999: [2,4,5,999] -> [3,-1,-1,-1]
-        if state["in_end"] and state["end_count"] == 0:
-            new_tokens = output[prev_length:]
-            stopping_thinking = (
-                self.think_end_token_ids[state["end_count"]] in new_tokens
-            )
-            if not stopping_thinking:
-                state["in_think"] = True
-                state["in_end"] = False
-                state["end_count"] = 0
-                state["bonus_token_forced"] = False
+        # (The former end_count==0 rejection-recovery branch is subsumed by
+        # the tail reconciliation in the in_end branch below, which also
+        # handles mid-sequence force failures that the old branch could not.)
 
         if not state["in_end"]:
             if absolute_start_pos >= 0 and absolute_end_pos >= 0:
@@ -423,47 +419,37 @@ class ThinkingBudgetStateHolder:
                 state["in_think"]
                 and total_thinking_tokens > state["thinking_token_budget"]
             ):
-                # Calculate force_index: position within spec_token_ids where
-                # forcing starts. If we're already over budget without spec
-                # tokens, force from position 0. Force from the position
-                # where budget is exceeded.
+                # Budget exhausted: start forcing the end sequence. Rows
+                # before ``start_row`` are still within budget and stay
+                # natural; from ``start_row`` on, every row is forced with
+                # the consecutive expected end tokens (see
+                # _schedule_end_forcing) so no row's commit depends on the
+                # target model's natural argmax.
                 state["in_think"] = False
                 state["in_end"] = True
                 state["end_count"] = 0
                 state["check_count_down"] = state["thinking_token_budget"]
                 remaining_budget = state["thinking_token_budget"] - state["think_count"]
                 spec_len = len(state["spec_token_ids"])
-                if 0 < remaining_budget < spec_len:
-                    state["force_index"] = [remaining_budget]
-
-                elif remaining_budget <= 0:
-                    state["force_index"] = [0]
-
-                else:
-                    # remaining_budget >= spec_len: all spec tokens are within
-                    # budget; force the bonus token position
-                    state["force_index"] = [len(state["spec_token_ids"])]
+                start_row = min(max(remaining_budget, 0), spec_len)
+                self._schedule_end_forcing(state, start_row, 0)
 
         else:
-            state["force_index"] = []
-            if len(state["spec_token_ids"]) > 0:
-                for i, token_id in enumerate(state["spec_token_ids"]):
-                    if state["end_count"] + 1 < len(self.think_end_token_ids):
-                        if token_id == self.think_end_token_ids[state["end_count"] + 1]:
-                            state["end_count"] += 1
-                        else:
-                            state["end_count"] += 1
-                            state["force_index"] = [i]
-                            break
-                    else:
-                        state["end_count"] += 1
-                if len(state["force_index"]) == 0:
-                    state["end_count"] += 1
-                    state["force_index"] = [len(state["spec_token_ids"])]
-            else:
-                state["end_count"] += 1
-                state["force_index"] = [0]
-            if state["end_count"] >= len(self.think_end_token_ids):
+            # Reconcile with what actually COMMITTED: the longest
+            # end-sequence prefix at the tail of the output is ground truth.
+            # The optimistic scheduling below can overshoot whenever a row
+            # rejects before a scheduled force lands (e.g. a natural
+            # within-budget row at the transition step, or random-sampling
+            # rejection); this scan repairs ``end_count`` every step and
+            # replaces the old end_count==0-only recovery branch.
+            end_ids = self.think_end_token_ids
+            committed = 0
+            for m in range(min(len(end_ids), len(output)), 0, -1):
+                if output[-m:] == end_ids[:m]:
+                    committed = m
+                    break
+            if committed == len(end_ids):
+                # The full end sequence is committed: forcing is complete.
                 state.update(
                     {
                         "in_end": False,
@@ -476,6 +462,64 @@ class ThinkingBudgetStateHolder:
                         "scan_offset": len(state.get("output_tok_ids", [])),
                     }
                 )
+                return
+            if committed == 0:
+                # Nothing of the end sequence landed (the forced token was
+                # displaced by a rejection): abandon this attempt and let the
+                # budget check re-trigger forcing on the next step.
+                state["in_think"] = True
+                state["in_end"] = False
+                state["end_count"] = 0
+                state["force_index"] = []
+                state["bonus_token_forced"] = False
+                return
+            state["end_count"] = committed - 1
+            self._schedule_end_forcing(state, 0, committed)
+
+    def _schedule_end_forcing(
+        self, state: dict[str, Any], start_row: int, start_pos: int
+    ) -> None:
+        """Schedule forcing of ``think_end_token_ids[start_pos:]`` onto the
+        sampling rows ``start_row..`` of this step.
+
+        Every row from ``start_row`` on is forced with the consecutive
+        expected end token — matched or not — so that under (greedy)
+        rejection sampling the committed tokens are exactly a prefix of the
+        end sequence: a matching draft is guaranteed acceptance (the forced
+        logit IS the target argmax) and a mismatching draft is replaced by
+        the forced token with all later rows discarded. Scheduling stops
+        after the first draft that diverges from its forced token; when
+        every draft row matches, the bonus slot is forced as well.
+
+        (Previously only the first mismatching row was forced; matched rows
+        relied on the target model naturally emitting the end token, and a
+        stray argmax there committed a wrong token while ``end_count`` had
+        already advanced past it — mangling multi-token reasoning_end_str
+        sequences under MTP speculative decoding.)
+        """
+        end_ids = self.think_end_token_ids
+        spec = state["spec_token_ids"]
+        next_pos = start_pos
+        force_index: list[int] = []
+        state["force_base"] = start_pos
+        for i in range(start_row, len(spec)):
+            if next_pos >= len(end_ids):
+                break
+            force_index.append(i)
+            matched = spec[i] == end_ids[next_pos]
+            next_pos += 1
+            if not matched:
+                break
+        else:
+            # All forced draft rows matched (or there were none): the bonus
+            # slot will be reached, force it with the next end token too.
+            if next_pos < len(end_ids):
+                force_index.append(len(spec))
+                next_pos += 1
+        state["force_index"] = force_index
+        # Optimistic advance; the tail reconciliation above repairs this on
+        # the next step if a natural row rejected before the forces landed.
+        state["end_count"] = max(state["end_count"], next_pos - 1)
 
     def _apply_forcing_to_logits(
         self,
@@ -511,44 +555,42 @@ class ThinkingBudgetStateHolder:
             if seq_idx not in self.cu_num_tokens:
                 continue
             state = self._state[seq_idx]
-            if state.get("in_end", False):
-                # logits processor in spec mode are called twice
-                # once for bonus token logits and
-                # second time for the target logits
-                # in case the force index is bonus token index
-                # we change the force index to 0
-                if predict_bonus_token:
-                    if state.get("force_index") and state["force_index"][0] < len(
-                        state["spec_token_ids"]
-                    ):
+            if not state.get("in_end", False):
+                continue
+            force_index = state.get("force_index", [])
+            if len(force_index) == 0:
+                continue
+            # ``force_base`` is the end-sequence index forced by the FIRST
+            # entry of ``force_index``; consecutive entries force consecutive
+            # end-sequence tokens. Producers that set a single force entry
+            # leave it as None and fall back to ``end_count`` (their
+            # pre-advance value), matching the previous behavior exactly.
+            base = state.get("force_base")
+            if base is None:
+                base = state.get("end_count", 0)
+            spec_len = len(state["spec_token_ids"])
+            for k, force_idx in enumerate(force_index):
+                token_pos = base + k
+                if token_pos >= len(self.think_end_token_ids):
+                    break
+                if self.in_spec_mode and predict_bonus_token:
+                    # Bonus-call logits: one row per request. Only the
+                    # bonus-slot entry (force_idx == spec_len) applies here;
+                    # draft rows belong to the target call.
+                    if force_idx < spec_len:
                         continue
-                    else:
-                        state["force_index"] = [0]
-                # continue enforcing the end thinking tokens
-                if state["end_count"] > 0:
-                    state["bonus_token_forced"] = False
-                if state and not state["bonus_token_forced"]:
-                    force_index = state.get("force_index", [])
-                    if len(force_index) == 0:
+                    mask_idx = self.cu_num_tokens[seq_idx]
+                elif self.in_spec_mode:
+                    # Target-call logits: one row per draft token. The
+                    # bonus-slot entry is applied by the bonus call.
+                    if force_idx >= spec_len:
                         continue
-                    end_count = state.get("end_count", 0)
-                    for force_idx in force_index:
-                        if end_count < len(self.think_end_token_ids):
-                            mask_idx = self.cu_num_tokens[seq_idx] + force_idx
-                            if (
-                                mask_idx < self._mask_capacity
-                                and mask_idx < logits.shape[0]
-                            ):
-                                active_indices_cpu.append(mask_idx)
-                                force_tokens_cpu.append(
-                                    self.think_end_token_ids[end_count]
-                                )
-                            if predict_bonus_token:
-                                if state["end_count"] > 0:
-                                    state["bonus_token_forced"] = False
-                                    state["force_index"] = []
-                                else:
-                                    state["bonus_token_forced"] = True
+                    mask_idx = self.cu_num_tokens[seq_idx] + force_idx
+                else:
+                    mask_idx = self.cu_num_tokens[seq_idx] + force_idx
+                if mask_idx < self._mask_capacity and mask_idx < logits.shape[0]:
+                    active_indices_cpu.append(mask_idx)
+                    force_tokens_cpu.append(self.think_end_token_ids[token_pos])
 
         if active_indices_cpu:
             device = logits.device

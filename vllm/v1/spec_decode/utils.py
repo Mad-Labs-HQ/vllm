@@ -562,7 +562,12 @@ def copy_and_expand_dflash_inputs_kernel(
     )
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
+# NOT compiled: the body gathers from num_computed_tokens and scatters back
+# into the same tensor with a different index map (prev_positions after
+# condense() reordering). Eager execution materializes the gather before the
+# in-place copy_; a fused inductor kernel has no such barrier and can race
+# the aliased read/write, yielding garbage num_computed/num_accepted that
+# downstream GDN/align kernels turn into out-of-bounds state accesses.
 def update_num_computed_tokens_for_batch_change(
     num_computed_tokens: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
@@ -576,12 +581,19 @@ def update_num_computed_tokens_for_batch_change(
     Requests that had drafts: corrected = prev_gpu + valid_count.
     New requests or non-draft (e.g. prefills): use CPU value directly.
     """
-    # Clamp because prev_positions can be -1 for new requests
-    gather_indices = prev_positions.clamp(min=0)
+    # Clamp both ends: prev_positions can be -1 for new requests, and a stale
+    # mapping after batch reordering must not index past last step's rows.
+    gather_indices = prev_positions.clamp(
+        min=0, max=valid_sampled_token_count.shape[0] - 1
+    )
 
-    valid_counts = valid_sampled_token_count[gather_indices]
-    prev_computed = num_computed_tokens[gather_indices]
+    # Bound accepted counts to the only legal range [0, num_drafts+1]; a raced
+    # or stale sampler buffer must not inject huge values into the block/state
+    # index arithmetic of the mamba align kernels.
+    valid_counts = valid_sampled_token_count[gather_indices].clamp(min=0)
     prev_drafts = prev_num_draft_tokens[gather_indices]
+    valid_counts = torch.minimum(valid_counts, (prev_drafts + 1).to(valid_counts.dtype))
+    prev_computed = num_computed_tokens[gather_indices].clone()
 
     participating = (prev_positions >= 0) & (prev_drafts > 0)
     corrected = prev_computed + valid_counts.int()

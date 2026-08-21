@@ -52,6 +52,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     stride_indices_tok: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
     INPLACE_FINAL_STATE: tl.constexpr,  # whether to store final state inplace
+    NUM_STATE_SLOTS: tl.constexpr,  # state pool extent for debug asserts
     IS_BETA_HEADWISE: tl.constexpr,  # whether beta is headwise vector or scalar,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -103,12 +104,23 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
             if IS_SPEC_DECODING:
-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
+                # Clamp: num_accepted can transiently be 0 for discarded rows
+                # under batch churn; -1 would read one element before this
+                # row's indices and yield a garbage state pointer.
+                i_t = tl.maximum(
+                    tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1, 0
+                )
+                tl.device_assert(
+                    i_t < stride_indices_seq, "fr_fwd_it_oob: num_accepted > row"
+                )
             else:
                 i_t = 0
             # Load state index and check for invalid entries
             state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
                 tl.int64
+            )
+            tl.device_assert(
+                state_idx < NUM_STATE_SLOTS, "fr_fwd_init_oob: state_idx >= pool"
             )
             # Skip if state index is invalid (NULL_BLOCK_ID=0)
             if state_idx <= 0:
@@ -154,6 +166,10 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             final_state_idx = tl.load(
                 ssm_state_indices + i_n * stride_indices_seq + i_t
             ).to(tl.int64)
+            tl.device_assert(
+                final_state_idx < NUM_STATE_SLOTS,
+                "fr_fwd_store_oob: final_state_idx >= pool",
+            )
             # Only store if state index is valid (not NULL_BLOCK_ID=0)
             if final_state_idx > 0:
                 p_ht = ht + final_state_idx * stride_final_state_token
@@ -244,6 +260,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         IS_BETA_HEADWISE=beta.ndim == v.ndim,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         INPLACE_FINAL_STATE=inplace_final_state,
+        NUM_STATE_SLOTS=initial_state.shape[0],
         IS_KDA=False,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -278,6 +295,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    NUM_STATE_SLOTS: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -290,6 +308,9 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     mask_h = mask_v[:, None] & mask_k[None, :]
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
+    tl.device_assert(
+        state_idx < NUM_STATE_SLOTS, "fr_packed_oob: state_idx >= pool"
+    )
     p_o = o + (i_n * HV + i_hv) * V + o_v
 
     # Skip if state index is invalid (NULL_BLOCK_ID=0)
@@ -472,6 +493,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        NUM_STATE_SLOTS=initial_state.shape[0],
         num_warps=num_warps,
         num_stages=num_stages,
     )

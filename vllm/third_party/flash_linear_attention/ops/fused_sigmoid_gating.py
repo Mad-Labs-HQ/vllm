@@ -58,6 +58,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    NUM_STATE_SLOTS: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -103,12 +104,21 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
             if IS_SPEC_DECODING:
-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
+                # Clamp: num_accepted can transiently be 0 under batch churn.
+                i_t = tl.maximum(
+                    tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1, 0
+                )
+                tl.device_assert(
+                    i_t < stride_indices_seq, "fsg_it_oob: num_accepted > row"
+                )
             else:
                 i_t = 0
             # Load state index and check for invalid entries
             state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
                 tl.int64
+            )
+            tl.device_assert(
+                state_idx < NUM_STATE_SLOTS, "fsg_init_oob: state_idx >= pool"
             )
             # Skip if state index is invalid (NULL_BLOCK_ID=0)
             if state_idx <= 0:
@@ -159,6 +169,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             final_state_idx = tl.load(
                 ssm_state_indices + i_n * stride_indices_seq + i_t
             ).to(tl.int64)
+            tl.device_assert(
+                final_state_idx < NUM_STATE_SLOTS,
+                "fsg_store_oob: final_state_idx >= pool",
+            )
             # Only store if state index is valid (not NULL_BLOCK_ID=0)
             if final_state_idx > 0:
                 p_ht = ht + final_state_idx * stride_final_state_token
@@ -272,6 +286,7 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        NUM_STATE_SLOTS=initial_state.shape[0],
         num_warps=num_warps,
         num_stages=num_stages,
     )

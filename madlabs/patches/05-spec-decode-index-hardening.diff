@@ -1,0 +1,189 @@
+--- a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py
+@@ -52,6 +52,7 @@
+     stride_indices_tok: tl.constexpr,
+     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
+     INPLACE_FINAL_STATE: tl.constexpr,  # whether to store final state inplace
++    NUM_STATE_SLOTS: tl.constexpr,  # state pool extent for debug asserts
+     IS_BETA_HEADWISE: tl.constexpr,  # whether beta is headwise vector or scalar,
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+     IS_VARLEN: tl.constexpr,
+@@ -103,13 +104,24 @@
+     if USE_INITIAL_STATE:
+         if IS_CONTINUOUS_BATCHING:
+             if IS_SPEC_DECODING:
+-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
++                # Clamp: num_accepted can transiently be 0 for discarded rows
++                # under batch churn; -1 would read one element before this
++                # row's indices and yield a garbage state pointer.
++                i_t = tl.maximum(
++                    tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1, 0
++                )
++                tl.device_assert(
++                    i_t < stride_indices_seq, "fr_fwd_it_oob: num_accepted > row"
++                )
+             else:
+                 i_t = 0
+             # Load state index and check for invalid entries
+             state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                 tl.int64
+             )
++            tl.device_assert(
++                state_idx < NUM_STATE_SLOTS, "fr_fwd_init_oob: state_idx >= pool"
++            )
+             # Skip if state index is invalid (NULL_BLOCK_ID=0)
+             if state_idx <= 0:
+                 return
+@@ -154,6 +166,10 @@
+             final_state_idx = tl.load(
+                 ssm_state_indices + i_n * stride_indices_seq + i_t
+             ).to(tl.int64)
++            tl.device_assert(
++                final_state_idx < NUM_STATE_SLOTS,
++                "fr_fwd_store_oob: final_state_idx >= pool",
++            )
+             # Only store if state index is valid (not NULL_BLOCK_ID=0)
+             if final_state_idx > 0:
+                 p_ht = ht + final_state_idx * stride_final_state_token
+@@ -244,6 +260,7 @@
+         IS_BETA_HEADWISE=beta.ndim == v.ndim,
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         INPLACE_FINAL_STATE=inplace_final_state,
++        NUM_STATE_SLOTS=initial_state.shape[0],
+         IS_KDA=False,
+         num_warps=num_warps,
+         num_stages=num_stages,
+@@ -278,6 +295,7 @@
+     BV: tl.constexpr,
+     SOFTPLUS_THRESHOLD: tl.constexpr,
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
++    NUM_STATE_SLOTS: tl.constexpr,
+ ):
+     i_v, i_nh = tl.program_id(0), tl.program_id(1)
+     i_n, i_hv = i_nh // HV, i_nh % HV
+@@ -290,6 +308,9 @@
+     mask_h = mask_v[:, None] & mask_k[None, :]
+ 
+     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
++    tl.device_assert(
++        state_idx < NUM_STATE_SLOTS, "fr_packed_oob: state_idx >= pool"
++    )
+     p_o = o + (i_n * HV + i_hv) * V + o_v
+ 
+     # Skip if state index is invalid (NULL_BLOCK_ID=0)
+@@ -472,6 +493,7 @@
+         BV=BV,
+         SOFTPLUS_THRESHOLD=20.0,
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
++        NUM_STATE_SLOTS=initial_state.shape[0],
+         num_warps=num_warps,
+         num_stages=num_stages,
+     )
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -871,8 +871,10 @@
+         # - accept 1 tokens: [history2, ..., historyM, draft1]
+         # - accept 2 tokens: [history3, ..., historyM, draft1, draft2]
+         # - and so on.
+-        conv_state_token_offset = (
+-            tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
++        # Clamp: num_accepted can transiently be 0 for discarded rows under
++        # batch churn; -1 would walk the conv-state pointer out of the row.
++        conv_state_token_offset = tl.maximum(
++            tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1, 0
+         )
+     else:
+         conv_state_token_offset = 0
+--- a/vllm/v1/spec_decode/utils.py
++++ b/vllm/v1/spec_decode/utils.py
+@@ -562,7 +562,12 @@
+     )
+ 
+ 
+-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
++# NOT compiled: the body gathers from num_computed_tokens and scatters back
++# into the same tensor with a different index map (prev_positions after
++# condense() reordering). Eager execution materializes the gather before the
++# in-place copy_; a fused inductor kernel has no such barrier and can race
++# the aliased read/write, yielding garbage num_computed/num_accepted that
++# downstream GDN/align kernels turn into out-of-bounds state accesses.
+ def update_num_computed_tokens_for_batch_change(
+     num_computed_tokens: torch.Tensor,
+     num_accepted_tokens: torch.Tensor,
+@@ -576,12 +581,19 @@
+     Requests that had drafts: corrected = prev_gpu + valid_count.
+     New requests or non-draft (e.g. prefills): use CPU value directly.
+     """
+-    # Clamp because prev_positions can be -1 for new requests
+-    gather_indices = prev_positions.clamp(min=0)
++    # Clamp both ends: prev_positions can be -1 for new requests, and a stale
++    # mapping after batch reordering must not index past last step's rows.
++    gather_indices = prev_positions.clamp(
++        min=0, max=valid_sampled_token_count.shape[0] - 1
++    )
+ 
+-    valid_counts = valid_sampled_token_count[gather_indices]
+-    prev_computed = num_computed_tokens[gather_indices]
++    # Bound accepted counts to the only legal range [0, num_drafts+1]; a raced
++    # or stale sampler buffer must not inject huge values into the block/state
++    # index arithmetic of the mamba align kernels.
++    valid_counts = valid_sampled_token_count[gather_indices].clamp(min=0)
+     prev_drafts = prev_num_draft_tokens[gather_indices]
++    valid_counts = torch.minimum(valid_counts, (prev_drafts + 1).to(valid_counts.dtype))
++    prev_computed = num_computed_tokens[gather_indices].clone()
+ 
+     participating = (prev_positions >= 0) & (prev_drafts > 0)
+     corrected = prev_computed + valid_counts.int()
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+@@ -58,6 +58,7 @@
+     IS_CONTINUOUS_BATCHING: tl.constexpr,
+     IS_SPEC_DECODING: tl.constexpr,
+     IS_KDA: tl.constexpr,
++    NUM_STATE_SLOTS: tl.constexpr,
+ ):
+     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+     i_n, i_hv = i_nh // HV, i_nh % HV
+@@ -103,13 +104,22 @@
+     if USE_INITIAL_STATE:
+         if IS_CONTINUOUS_BATCHING:
+             if IS_SPEC_DECODING:
+-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
++                # Clamp: num_accepted can transiently be 0 under batch churn.
++                i_t = tl.maximum(
++                    tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1, 0
++                )
++                tl.device_assert(
++                    i_t < stride_indices_seq, "fsg_it_oob: num_accepted > row"
++                )
+             else:
+                 i_t = 0
+             # Load state index and check for invalid entries
+             state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                 tl.int64
+             )
++            tl.device_assert(
++                state_idx < NUM_STATE_SLOTS, "fsg_init_oob: state_idx >= pool"
++            )
+             # Skip if state index is invalid (NULL_BLOCK_ID=0)
+             if state_idx <= 0:
+                 return
+@@ -159,6 +169,10 @@
+             final_state_idx = tl.load(
+                 ssm_state_indices + i_n * stride_indices_seq + i_t
+             ).to(tl.int64)
++            tl.device_assert(
++                final_state_idx < NUM_STATE_SLOTS,
++                "fsg_store_oob: final_state_idx >= pool",
++            )
+             # Only store if state index is valid (not NULL_BLOCK_ID=0)
+             if final_state_idx > 0:
+                 p_ht = ht + final_state_idx * stride_final_state_token
+@@ -272,6 +286,7 @@
+         INPLACE_FINAL_STATE=inplace_final_state,
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         IS_KDA=is_kda,
++        NUM_STATE_SLOTS=initial_state.shape[0],
+         num_warps=num_warps,
+         num_stages=num_stages,
+     )

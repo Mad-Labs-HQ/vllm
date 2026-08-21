@@ -54,6 +54,7 @@ class ToolCallSlot:
         "name_sent",
         "string_keys",
         "streamed_json",
+        "truncated",
     )
 
     def __init__(self) -> None:
@@ -64,6 +65,10 @@ class ToolCallSlot:
         self.name_sent: bool = False
         self.string_keys: set[str] | None = None
         self.streamed_json: str = ""
+        # True when the stream ended inside this call (max_tokens truncation):
+        # argument conversion then runs in partial mode to salvage the
+        # unclosed trailing parameter (issue #47903).
+        self.truncated: bool = False
 
     @property
     def args(self) -> str:
@@ -865,8 +870,13 @@ class ParserEngine(Parser):
         if idx >= len(self._tool_slots):
             return
 
-        remaining = self._flush_arg_converter(idx)
         slot = self._tool_slots[idx]
+        # The engine's end-of-input flush marks calls that were cut off
+        # mid-generation; record it before converting arguments.
+        if event.value == "truncated":
+            slot.truncated = True
+
+        remaining = self._flush_arg_converter(idx)
 
         if not slot.name_sent:
             name = slot.name or self._try_extract_name(idx) or ""
@@ -982,7 +992,11 @@ class ParserEngine(Parser):
 
         slot = self._tool_slots[idx]
         try:
-            final_json = converter(slot.args, False)
+            # partial mode only for calls the engine marked as truncated by
+            # end-of-input (max_tokens): the converter then salvages the
+            # unclosed trailing parameter instead of dropping the arguments
+            # to "{}" (issue #47903). Complete calls keep strict parsing.
+            final_json = converter(slot.args, slot.truncated)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
             return None
@@ -1034,7 +1048,11 @@ class ParserEngine(Parser):
                 converter = self._arg_converter
                 if converter is not None:
                     try:
-                        args_json = converter(raw_body, False)
+                        # Same truncation-aware conversion as the flush path:
+                        # this builder produces the final non-streaming
+                        # ToolCall objects and must not drop the salvageable
+                        # arguments of a max_tokens-truncated call.
+                        args_json = converter(raw_body, slot.truncated)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         logger.debug(
                             "arg converter failed (extract): %s", raw_body[:80]

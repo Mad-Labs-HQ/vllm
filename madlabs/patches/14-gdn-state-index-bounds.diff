@@ -1,0 +1,133 @@
+# patch-14: two-sided bounds on the GDN/mamba recurrent state index.
+#
+# WHY (2026-09-07, after the SECOND Xid 31 on the INT6-DFlash2-W8 deploy):
+# patch-05 hardened the LOW side of this path (it clamps num_accepted-1 to
+# >= 0) and added tl.device_assert()s for the HIGH side. Those asserts are
+# dead code in every normal run -- triton/language/semantic.py:1850 reads
+#     def device_assert(self, cond, msg, mask):
+#         if not self.builder.options.debug:
+#             return
+# and nothing sets TRITON_DEBUG. So an over-range slot index went straight
+# into `h0 + state_idx * stride_init_state_token` and was dereferenced,
+# producing a wild address. Under PYTORCH_CUDA_ALLOC_CONF=expandable_segments
+# :True that address is usually a reserved-but-unmapped VA, which is exactly
+# the observed fault:
+#     NVRM: Xid (PCI:0000:01:00): 31 ... ENGINE GRAPHICS GPC1 GPCCLIENT_T1_11
+#     faulted @ 0x552_f4000000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_READ
+#
+# WHAT: turn the existing low-side guards into two-sided ones (always live,
+# not debug-only), and clamp i_t so a stale num_accepted cannot read out of
+# this request's row of ssm_state_indices. The device_asserts are KEPT so a
+# TRITON_DEBUG=1 canary still names the site.
+#
+# SCOPE / LIMITS -- read before trusting this:
+#   * This is CONTAINMENT, not a cure. It stops the engine kill; it does not
+#     fix whatever produces the out-of-range index (the stale
+#     prev_positions / idx_mapping / num_accepted churn that patch-05
+#     documents). A skipped load means that row starts from zero state; a
+#     skipped store means its recurrent state does not advance. Both are
+#     wrong-but-contained for ONE request, with no cross-request corruption.
+#   * It therefore converts a loud failure into a quiet one. Pair it with
+#     TRITON_DEBUG=1 on a canary leg, or you will never learn it fired.
+#   * It only covers the GDN state path. If the wild index is actually coming
+#     from the attention block table, this patch changes nothing -- which
+#     makes it a useful discriminator: crashes stopping confirms the GDN
+#     state index; crashes continuing points at the FlashInfer/paged path.
+#
+# Applies to vllm 0.27.1 site-packages ON TOP OF patch-05 (it depends on the
+# NUM_STATE_SLOTS constexpr that patch-05 threads through). Apply with:
+#   patch -b -p1 -d "$SITE" < patches-0.27/14-gdn-state-index-bounds.diff
+# NOTE uv hardlinks site-packages across vllm-env-0.27 and vllm-env-0.27-fi618
+# -- an in-place edit lands in BOTH venvs.
+--- a/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py	2026-09-07 09:24:01.749826419 -0700
++++ b/vllm/third_party/flash_linear_attention/ops/fused_recurrent.py	2026-09-07 09:24:20.704763307 -0700
+@@ -113,6 +113,10 @@
+                 tl.device_assert(
+                     i_t < stride_indices_seq, "fr_fwd_it_oob: num_accepted > row"
+                 )
++                # patch-14: keep the read inside this request's row. A stale
++                # num_accepted otherwise walks into the next row's indices, or
++                # past the end of the tensor entirely on the last row.
++                i_t = tl.minimum(i_t, stride_indices_seq - 1)
+             else:
+                 i_t = 0
+             # Load state index and check for invalid entries
+@@ -122,8 +126,12 @@
+             tl.device_assert(
+                 state_idx < NUM_STATE_SLOTS, "fr_fwd_init_oob: state_idx >= pool"
+             )
+-            # Skip if state index is invalid (NULL_BLOCK_ID=0)
+-            if state_idx <= 0:
++            # Skip if state index is invalid (NULL_BLOCK_ID=0) or outside the
++            # state pool. patch-14: the upper bound above is device_assert-only
++            # and tl.device_assert compiles to NOTHING unless TRITON_DEBUG is
++            # set, so an over-range slot reached h0 + state_idx * stride
++            # unchecked -> wild pointer -> Xid 31 FAULT_PDE.
++            if state_idx <= 0 or state_idx >= NUM_STATE_SLOTS:
+                 return
+             p_h0 = h0 + state_idx * stride_init_state_token
+         else:
+@@ -170,8 +178,9 @@
+                 final_state_idx < NUM_STATE_SLOTS,
+                 "fr_fwd_store_oob: final_state_idx >= pool",
+             )
+-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
+-            if final_state_idx > 0:
++            # Only store if state index is valid (not NULL_BLOCK_ID=0) and
++            # inside the pool -- see the patch-14 note above.
++            if final_state_idx > 0 and final_state_idx < NUM_STATE_SLOTS:
+                 p_ht = ht + final_state_idx * stride_final_state_token
+                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+@@ -313,8 +322,10 @@
+     )
+     p_o = o + (i_n * HV + i_hv) * V + o_v
+ 
+-    # Skip if state index is invalid (NULL_BLOCK_ID=0)
+-    if state_idx <= 0:
++    # Skip if state index is invalid (NULL_BLOCK_ID=0) or outside the pool.
++    # patch-14: this one index feeds BOTH the p_h0 load and the p_ht store
++    # below, so a single guard here covers the read and the write.
++    if state_idx <= 0 or state_idx >= NUM_STATE_SLOTS:
+         zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
+         tl.store(p_o, zero, mask=mask_v)
+         return
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py	2026-09-07 09:24:01.751459752 -0700
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py	2026-09-07 09:24:20.705002336 -0700
+@@ -111,6 +111,9 @@
+                 tl.device_assert(
+                     i_t < stride_indices_seq, "fsg_it_oob: num_accepted > row"
+                 )
++                # patch-14: keep the read inside this request's row (see the
++                # matching note in fused_recurrent.py).
++                i_t = tl.minimum(i_t, stride_indices_seq - 1)
+             else:
+                 i_t = 0
+             # Load state index and check for invalid entries
+@@ -120,8 +123,12 @@
+             tl.device_assert(
+                 state_idx < NUM_STATE_SLOTS, "fsg_init_oob: state_idx >= pool"
+             )
+-            # Skip if state index is invalid (NULL_BLOCK_ID=0)
+-            if state_idx <= 0:
++            # Skip if state index is invalid (NULL_BLOCK_ID=0) or outside the
++            # state pool. patch-14: the upper bound above is device_assert-only
++            # and tl.device_assert compiles to NOTHING unless TRITON_DEBUG is
++            # set, so an over-range slot reached h0 + state_idx * stride
++            # unchecked -> wild pointer -> Xid 31 FAULT_PDE.
++            if state_idx <= 0 or state_idx >= NUM_STATE_SLOTS:
+                 return
+             p_h0 = h0 + state_idx * stride_init_state_token
+         else:
+@@ -173,8 +180,9 @@
+                 final_state_idx < NUM_STATE_SLOTS,
+                 "fsg_store_oob: final_state_idx >= pool",
+             )
+-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
+-            if final_state_idx > 0:
++            # Only store if state index is valid (not NULL_BLOCK_ID=0) and
++            # inside the pool -- see the patch-14 note above.
++            if final_state_idx > 0 and final_state_idx < NUM_STATE_SLOTS:
+                 p_ht = ht + final_state_idx * stride_final_state_token
+                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)

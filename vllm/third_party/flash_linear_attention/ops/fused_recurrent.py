@@ -113,6 +113,10 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 tl.device_assert(
                     i_t < stride_indices_seq, "fr_fwd_it_oob: num_accepted > row"
                 )
+                # patch-14: keep the read inside this request's row. A stale
+                # num_accepted otherwise walks into the next row's indices, or
+                # past the end of the tensor entirely on the last row.
+                i_t = tl.minimum(i_t, stride_indices_seq - 1)
             else:
                 i_t = 0
             # Load state index and check for invalid entries
@@ -122,8 +126,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             tl.device_assert(
                 state_idx < NUM_STATE_SLOTS, "fr_fwd_init_oob: state_idx >= pool"
             )
-            # Skip if state index is invalid (NULL_BLOCK_ID=0)
-            if state_idx <= 0:
+            # Skip if state index is invalid (NULL_BLOCK_ID=0) or outside the
+            # state pool. patch-14: the upper bound above is device_assert-only
+            # and tl.device_assert compiles to NOTHING unless TRITON_DEBUG is
+            # set, so an over-range slot reached h0 + state_idx * stride
+            # unchecked -> wild pointer -> Xid 31 FAULT_PDE.
+            if state_idx <= 0 or state_idx >= NUM_STATE_SLOTS:
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
@@ -170,8 +178,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 final_state_idx < NUM_STATE_SLOTS,
                 "fr_fwd_store_oob: final_state_idx >= pool",
             )
-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
-            if final_state_idx > 0:
+            # Only store if state index is valid (not NULL_BLOCK_ID=0) and
+            # inside the pool -- see the patch-14 note above.
+            if final_state_idx > 0 and final_state_idx < NUM_STATE_SLOTS:
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
@@ -313,8 +322,10 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     )
     p_o = o + (i_n * HV + i_hv) * V + o_v
 
-    # Skip if state index is invalid (NULL_BLOCK_ID=0)
-    if state_idx <= 0:
+    # Skip if state index is invalid (NULL_BLOCK_ID=0) or outside the pool.
+    # patch-14: this one index feeds BOTH the p_h0 load and the p_ht store
+    # below, so a single guard here covers the read and the write.
+    if state_idx <= 0 or state_idx >= NUM_STATE_SLOTS:
         zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
         tl.store(p_o, zero, mask=mask_v)
         return

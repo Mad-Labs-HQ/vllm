@@ -1096,7 +1096,13 @@ class OpenAIServingChat(GenerateBaseServing):
             # In OpenAI's API, when a tool is called, the finish_reason is:
             # "tool_calls" for "auto" or "required" tool calls,
             # and "stop" for named tool calls.
-            is_finish_reason_tool_calls = auto_tools_called or (
+            # Both branches require a natural stop: a call truncated by
+            # max_tokens must report "length" so clients can detect that the
+            # parsed tool call may be incomplete (issue #47903). The
+            # "required" branch already guarded this; "auto" did not.
+            is_finish_reason_tool_calls = (
+                auto_tools_called and output.finish_reason in (None, "stop")
+            ) or (
                 request.tool_choice
                 and request.tool_choice == "required"
                 and output.finish_reason == "stop"

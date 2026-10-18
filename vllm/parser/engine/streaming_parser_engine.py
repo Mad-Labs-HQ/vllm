@@ -319,9 +319,22 @@ class StreamingParserEngine:
                 self._array_in_element if self.config.tool_call_body_array else True
             )
             if end_open_call and self.tool_index >= 0:
+                # Input ended inside a tool call. Any state but TOOL_BETWEEN
+                # means the function body never closed — the call was cut off
+                # mid-generation (e.g. max_tokens). Mark the synthesized end
+                # event so argument conversion can salvage the unclosed
+                # trailing parameter instead of dropping it (issue #47903).
+                # ``value`` is unused by consumers of natural TOOL_CALL_END
+                # events, so this is a pure marker. In array mode an open
+                # element is always in TOOL_ARGS, so it is marked truncated.
                 events.append(
                     SemanticEvent(
                         EventType.TOOL_CALL_END,
+                        value=(
+                            "truncated"
+                            if self.state != ParserState.TOOL_BETWEEN
+                            else ""
+                        ),
                         tool_index=self.tool_index,
                     )
                 )

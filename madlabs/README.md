@@ -1,4 +1,4 @@
-# Mad Labs vLLM trunk: v0.32.0 + 7 patches
+# Mad Labs vLLM trunk: v0.32.0 + 8 patches
 
 Branch `madlabs/main` is upstream tag **`v0.32.0`** (`5df63a7203`) plus one
 commit per patch, in `madlabs/patches/series` order. Every commit touches
@@ -20,6 +20,7 @@ Earlier branches it replaces: `madlabs/v0.27.1-prod` (patches 01-07) and
 | 06-async-proposer-sync | v1/worker/gpu_model_runner.py | next batch mutates block tables while the drafter still reads them (PR #40610) | #40610 closed unmerged | async scheduling + spec decode, **V1 runner only** |
 | 07-topk-topp-underflow | v1/sample/ops/topk_topp_triton.py | unsigned underflow in `num_keep` silently corrupts top-k/top-p on extreme logit rows | unchanged in the monolithic kernel; new split top-p path (#54651) already safe | every sampled Qwen deploy, both runners |
 | 14-gdn-state-index-bounds | fla/ops/{fused_recurrent,fused_sigmoid_gating}.py | out-of-pool GDN state index → Xid 31 FAULT_PDE engine kill (device_asserts are compiled out) | unchanged upstream | Qwen3.8 GDN + spec decode at high KV pressure; depends on 05 |
+| 15-logprob-token-ids-512 | sampling_params.py | a structured read whose question has more than 128 label token ids is rejected (`MAX_LOGPROB_TOKEN_IDS` = 128) | unchanged upstream (128 in v0.32.0) | DiffusionGemma decision study (many-option reads, e.g. CLINC150's 151 intents); both runners |
 
 Commit bodies give the full defect, fix and port notes for each patch.
 

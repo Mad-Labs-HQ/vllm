@@ -1,0 +1,91 @@
+diff --git a/vllm/parser/engine/parser_engine.py b/vllm/parser/engine/parser_engine.py
+index c74be931d2569b1792531228e4bec395210c3a3e..dd37c278e833861a9570adfacda1d40f49ec03f2 100644
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -61,6 +61,7 @@ class ToolCallSlot:
+         "name_sent",
+         "string_keys",
+         "streamed_json",
++        "truncated",
+     )
+ 
+     def __init__(self) -> None:
+@@ -71,6 +72,10 @@ class ToolCallSlot:
+         self.name_sent: bool = False
+         self.string_keys: set[str] | None = None
+         self.streamed_json: str = ""
++        # True when the stream ended inside this call (max_tokens truncation):
++        # argument conversion then runs in partial mode to salvage the
++        # unclosed trailing parameter (issue #47903).
++        self.truncated: bool = False
+ 
+     @property
+     def args(self) -> str:
+@@ -947,8 +952,13 @@ class ParserEngine(Parser):
+         if idx >= len(self._tool_slots):
+             return
+ 
+-        remaining = self._flush_arg_converter(idx)
+         slot = self._tool_slots[idx]
++        # The engine's end-of-input flush marks calls that were cut off
++        # mid-generation; record it before converting arguments.
++        if event.value == "truncated":
++            slot.truncated = True
++
++        remaining = self._flush_arg_converter(idx)
+ 
+         if not slot.name_sent:
+             name = slot.name or self._try_extract_name(idx) or ""
+@@ -1064,7 +1074,11 @@ class ParserEngine(Parser):
+ 
+         slot = self._tool_slots[idx]
+         try:
+-            final_json = converter(slot.args, False)
++            # partial mode only for calls the engine marked as truncated by
++            # end-of-input (max_tokens): the converter then salvages the
++            # unclosed trailing parameter instead of dropping the arguments
++            # to "{}" (issue #47903). Complete calls keep strict parsing.
++            final_json = converter(slot.args, slot.truncated)
+         except (json.JSONDecodeError, ValueError, TypeError):
+             logger.debug("arg converter failed (flush): %s", slot.args[:80])
+             return None
+@@ -1116,7 +1130,11 @@ class ParserEngine(Parser):
+                 converter = self._arg_converter
+                 if converter is not None:
+                     try:
+-                        args_json = converter(raw_body, False)
++                        # Same truncation-aware conversion as the flush path:
++                        # this builder produces the final non-streaming
++                        # ToolCall objects and must not drop the salvageable
++                        # arguments of a max_tokens-truncated call.
++                        args_json = converter(raw_body, slot.truncated)
+                     except (json.JSONDecodeError, ValueError, TypeError):
+                         logger.debug(
+                             "arg converter failed (extract): %s", raw_body[:80]
+diff --git a/vllm/parser/engine/streaming_parser_engine.py b/vllm/parser/engine/streaming_parser_engine.py
+index 3fd1ecdcb6560fbd0841aa051a14a4175da4ed02..62d54244c07a55416bcbe63fb08534039ce65b6b 100644
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -319,9 +319,22 @@ class StreamingParserEngine:
+                 self._array_in_element if self.config.tool_call_body_array else True
+             )
+             if end_open_call and self.tool_index >= 0:
++                # Input ended inside a tool call. Any state but TOOL_BETWEEN
++                # means the function body never closed — the call was cut off
++                # mid-generation (e.g. max_tokens). Mark the synthesized end
++                # event so argument conversion can salvage the unclosed
++                # trailing parameter instead of dropping it (issue #47903).
++                # ``value`` is unused by consumers of natural TOOL_CALL_END
++                # events, so this is a pure marker. In array mode an open
++                # element is always in TOOL_ARGS, so it is marked truncated.
+                 events.append(
+                     SemanticEvent(
+                         EventType.TOOL_CALL_END,
++                        value=(
++                            "truncated"
++                            if self.state != ParserState.TOOL_BETWEEN
++                            else ""
++                        ),
+                         tool_index=self.tool_index,
+                     )
+                 )

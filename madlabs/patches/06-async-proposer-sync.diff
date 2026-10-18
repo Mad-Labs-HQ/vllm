@@ -1,0 +1,69 @@
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index e19c1b84f457cb4a621945ab8040c5310eb42185..344b8a2ac4125c49a0a296abd265e1544422aa85 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4,6 +4,7 @@
+ import functools
+ import gc
+ import itertools
++import os
+ import threading
+ import time
+ from collections import defaultdict
+@@ -4303,6 +4304,56 @@ class GPUModelRunner(
+     @torch.inference_mode
+     def sample_tokens(
+         self, grammar_output: "GrammarOutput | None"
++    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
++        try:
++            return self._sample_tokens_impl(grammar_output)
++        finally:
++            # Re-record the prepare_inputs_event AFTER sample_tokens
++            # (which includes the spec-decode proposer) so the NEXT
++            # batch's execute_model waits for ALL GPU work from this
++            # step -- not just execute_model but also the proposer.
++            # Without this, the batch queue allows the next batch's
++            # _update_states to modify block tables while the current
++            # batch's proposer is still reading them on the GPU.
++            # (Backport of upstream PR #40610.)
++            if self.prepare_inputs_event is not None:
++                self.prepare_inputs_event.record()
++            # [DRAFTER-CSUM debug] every 50 steps, checksum drafter-owned
++            # weights + arange to catch in-place corruption red-handed.
++            if (
++                os.environ.get("VLLM_DRAFTER_CHECKSUM") == "1"
++                and getattr(self, "drafter", None) is not None
++            ):
++                self._csum_step = getattr(self, "_csum_step", 0) + 1
++                if self._csum_step % 50 == 1:
++                    try:
++                        acc = None
++                        nans = 0
++                        for p in self.drafter.model.parameters():
++                            # Skip tensors shared with the target (embed /
++                            # lm_head, >50M elems): target health proves them
++                            # intact, and a float() copy of them OOMs.
++                            if p.numel() > 50_000_000:
++                                continue
++                            pd = p.detach()
++                            s = pd.abs().sum(dtype=torch.float32)
++                            acc = s if acc is None else acc + s
++                            nans += int(torch.isnan(pd).sum(dtype=torch.float32).item())
++                        ar = self.drafter.arange
++                        ar_ok = bool(
++                            (ar == torch.arange(ar.shape[0], device=ar.device)).all()
++                        )
++                        print(
++                            f"[DRAFTER-CSUM] step={self._csum_step} "
++                            f"wsum={float(acc.item()):.6e} nans={nans} "
++                            f"arange_ok={ar_ok}",
++                            flush=True,
++                        )
++                    except Exception as e:
++                        print(f"[DRAFTER-CSUM] failed: {e}", flush=True)
++
++    def _sample_tokens_impl(
++        self, grammar_output: "GrammarOutput | None"
+     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
+         if self.execute_model_state is None:
+             kv_connector_output = self.kv_connector_output

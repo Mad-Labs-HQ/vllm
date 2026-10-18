@@ -29,9 +29,11 @@ logger = init_logger(__name__)
 _SAMPLING_EPS = 1e-5
 _MAX_TEMP = 1e-2
 
-MAX_LOGPROB_TOKEN_IDS = 128
+MAX_LOGPROB_TOKEN_IDS = 512
 """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
-the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
+the per-request row width allocated by the sampler's `LogprobTokenIdsState`.
+Raised from 128 so a structured read can score every label id of a question
+with more than 128 label tokens (e.g. CLINC150's 151 intents)."""
 
 MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
 """Upper bound on nested objects and arrays in a structured-output JSON schema

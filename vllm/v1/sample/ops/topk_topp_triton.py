@@ -201,7 +201,10 @@ def _topk_topp_kernel(
 
                     outlier_mask = (logits_blk > outlier_pivot) & mask_n
                     cumulative_pos = tl.cast(
-                        tl.cumsum(outlier_mask) - 1 + num_outliers, tl.int32
+                        tl.cumsum(outlier_mask).to(tl.int32)
+                        - 1
+                        + tl.cast(num_outliers, tl.int32),
+                        tl.int32,
                     )
                     num_outliers += tl.sum(outlier_mask)
                     write_pos = tl.where(outlier_mask, cumulative_pos, -1)
@@ -395,7 +398,22 @@ def _topk_topp_kernel(
 
                 duplicate_logit = min_larger
                 num_duplicate_logit = num_min_larger
-                num_keep = num_duplicate_logit - (k_pivots_num - k)
+                # Signed + clamped to [0, dup]. When the pivot search exits
+                # via the 18-iteration cap without a pivot satisfying
+                # k_pivots_num >= k (k_pivots_num stays 0 -- e.g. every
+                # thinking-budget +1e9 forced row), `k_pivots_num - k` wraps
+                # in uint32 and trips Triton's overflow sanitizer under
+                # TRITON_DEBUG=1. The double wrap cancels (dup + k -
+                # k_pivots_num >= dup, duplicate trim off either way), so
+                # this is sanitizer hygiene, not a sampling change.
+                num_keep_signed = tl.cast(num_duplicate_logit, tl.int32) - (
+                    tl.cast(k_pivots_num, tl.int32) - k
+                )
+                num_keep_signed = tl.maximum(num_keep_signed, 0)
+                num_keep = tl.cast(
+                    tl.minimum(num_keep_signed, tl.cast(num_duplicate_logit, tl.int32)),
+                    tl.uint32,
+                )
                 num_kept = tl.zeros((), dtype=tl.uint32)
 
                 # Top-k only path.  If there are fewer finite values
@@ -511,7 +529,9 @@ def _topk_topp_kernel(
                                 sum_exp_logits += tl.sum(probs_blk)
 
                                 cumulative_pos = tl.cast(
-                                    tl.cumsum(outlier_mask) - 1 + num_outliers_2,
+                                    tl.cumsum(outlier_mask).to(tl.int32)
+                                    - 1
+                                    + tl.cast(num_outliers_2, tl.int32),
                                     tl.int32,
                                 )
                                 num_outliers_2 += tl.sum(outlier_mask)
@@ -611,8 +631,20 @@ def _topk_topp_kernel(
                             tl.log(min_larger_prob * sum_exp_logits) + max_logit
                         )
                         num_duplicate_logit = num_min_larger
-                        num_keep = num_duplicate_logit - tl.cast(
-                            (p_pivots_sum - p) / min_larger_prob, tl.uint32
+                        # Signed + clamped: a non-converged pivot search can
+                        # leave (p_pivots_sum - p) negative, or larger than
+                        # the tied group's mass, so the float->uint32 cast
+                        # (saturating cvt on NVIDIA) and the uint32
+                        # subtraction wrap. Only the "larger" case changes
+                        # sampling: the tied group is dropped instead of
+                        # kept, and the kept mass stays >= p.
+                        _removed_f = (p_pivots_sum - p) / min_larger_prob
+                        _dup_f = tl.cast(num_duplicate_logit, tl.float32)
+                        _removed_f = tl.minimum(tl.maximum(_removed_f, 0.0), _dup_f)
+                        num_keep = tl.cast(
+                            tl.cast(num_duplicate_logit, tl.int32)
+                            - tl.cast(_removed_f, tl.int32),
+                            tl.uint32,
                         )
                         num_kept = tl.zeros((), dtype=tl.uint32)
 
@@ -703,7 +735,10 @@ def _topk_topp_kernel(
                     outlier_mask = (probs_blk > outlier_prob) & mask_n
                     sum_outlier_probs += tl.sum(outlier_mask * probs_blk)
                     cumulative_pos = tl.cast(
-                        tl.cumsum(outlier_mask) - 1 + num_outliers, tl.int32
+                        tl.cumsum(outlier_mask).to(tl.int32)
+                        - 1
+                        + tl.cast(num_outliers, tl.int32),
+                        tl.int32,
                     )
                     num_outliers += tl.sum(outlier_mask)
                     write_pos = tl.where(outlier_mask, cumulative_pos, -1)
@@ -851,8 +886,14 @@ def _topk_topp_kernel(
 
                 duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_sample
                 num_duplicate_logit = num_min_larger
-                num_keep = num_duplicate_logit - tl.cast(
-                    (p_pivots_sum - p) / min_larger_prob, tl.uint32
+                # Signed + clamped: see the top-k + top-p path above.
+                _removed_f2 = (p_pivots_sum - p) / min_larger_prob
+                _dup_f2 = tl.cast(num_duplicate_logit, tl.float32)
+                _removed_f2 = tl.minimum(tl.maximum(_removed_f2, 0.0), _dup_f2)
+                num_keep = tl.cast(
+                    tl.cast(num_duplicate_logit, tl.int32)
+                    - tl.cast(_removed_f2, tl.int32),
+                    tl.uint32,
                 )
                 num_kept = tl.zeros((), dtype=tl.uint32)
 

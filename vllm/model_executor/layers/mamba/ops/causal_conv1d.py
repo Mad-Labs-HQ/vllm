@@ -867,8 +867,10 @@ def _causal_conv1d_update_kernel(
         # - accept 1 tokens: [history2, ..., historyM, draft1]
         # - accept 2 tokens: [history3, ..., historyM, draft1, draft2]
         # - and so on.
-        conv_state_token_offset = (
-            tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
+        # Clamp: num_accepted can transiently be 0 for discarded rows under
+        # batch churn; -1 would walk the conv-state pointer out of the row.
+        conv_state_token_offset = tl.maximum(
+            tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1, 0
         )
     else:
         conv_state_token_offset = 0

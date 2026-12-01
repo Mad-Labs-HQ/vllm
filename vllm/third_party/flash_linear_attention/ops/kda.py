@@ -98,6 +98,9 @@ def fused_recurrent_kda_fwd(
         IS_BETA_HEADWISE=beta.ndim == v.ndim,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         INPLACE_FINAL_STATE=inplace_final_state,
+        # Shares fused_recurrent_gated_delta_rule_fwd_kernel, which needs the
+        # state pool extent (madlabs patch 05; the 0.27 diff missed this site).
+        NUM_STATE_SLOTS=initial_state.shape[0],
         IS_KDA=True,
         num_warps=num_warps,
         num_stages=num_stages,

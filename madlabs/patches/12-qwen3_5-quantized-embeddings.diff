@@ -1,0 +1,52 @@
+diff --git a/vllm/model_executor/models/qwen3_5.py b/vllm/model_executor/models/qwen3_5.py
+index 6b72104339875982985b532b92994f30b610588d..f47619a5011cbae9a2cbc98ceadef62e4b4b9af1 100644
+--- a/vllm/model_executor/models/qwen3_5.py
++++ b/vllm/model_executor/models/qwen3_5.py
+@@ -255,6 +255,8 @@ class Qwen3_5Model(Qwen3NextModel):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size,
+                 config.hidden_size,
++                quant_config=self.quant_config,
++                prefix=maybe_prefix(prefix, "embed_tokens"),
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
+diff --git a/vllm/model_executor/models/qwen3_5_mtp.py b/vllm/model_executor/models/qwen3_5_mtp.py
+index c8f0301badfcb6d4a03584e029450a5a115aee51..10ceaf733cbe99bd60795aef701982573e41df79 100644
+--- a/vllm/model_executor/models/qwen3_5_mtp.py
++++ b/vllm/model_executor/models/qwen3_5_mtp.py
+@@ -85,6 +85,8 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
+         self.embed_tokens = VocabParallelEmbedding(
+             self.vocab_size,
+             config.hidden_size,
++            quant_config=quant_config,
++            prefix=maybe_prefix(prefix, "embed_tokens"),
+         )
+ 
+         # Workaround: mtp.fc is stored as BF16 in NVFP4 checkpoints but is
+diff --git a/vllm/models/qwen3_5/nvidia/model.py b/vllm/models/qwen3_5/nvidia/model.py
+index e5d970337c66f48532e613798bf2cea86782de26..620bc66201ba2c468170f78569ddbc1486d7cd54 100644
+--- a/vllm/models/qwen3_5/nvidia/model.py
++++ b/vllm/models/qwen3_5/nvidia/model.py
+@@ -520,6 +520,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size,
+                 config.hidden_size,
++                quant_config=self.quant_config,
++                prefix=maybe_prefix(prefix, "embed_tokens"),
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
+diff --git a/vllm/models/qwen3_5/nvidia/mtp.py b/vllm/models/qwen3_5/nvidia/mtp.py
+index 09419335e276064c60f37ec8ce7d3cabdb57e7a7..74b787d7245d0240b02aefcdee6ef6a670680843 100644
+--- a/vllm/models/qwen3_5/nvidia/mtp.py
++++ b/vllm/models/qwen3_5/nvidia/mtp.py
+@@ -64,6 +64,8 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
+         self.embed_tokens = VocabParallelEmbedding(
+             self.vocab_size,
+             config.hidden_size,
++            quant_config=quant_config,
++            prefix=maybe_prefix(prefix, "embed_tokens"),
+         )
+ 
+         # Workaround: mtp.fc is stored as BF16 in NVFP4 checkpoints but is

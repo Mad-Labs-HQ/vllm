@@ -1,0 +1,91 @@
+diff --git a/vllm/entrypoints/openai/decisions/strategies.py b/vllm/entrypoints/openai/decisions/strategies.py
+index 86135e7df49e5d7d8b10321e733f9acac11ec7c7..c5a6048deac6bf091bf25e5870f61c7d7ea4566c 100644
+--- a/vllm/entrypoints/openai/decisions/strategies.py
++++ b/vllm/entrypoints/openai/decisions/strategies.py
+@@ -40,6 +40,7 @@ from vllm.outputs import RequestOutput
+ from vllm.pooling_params import PoolingParams
+ from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+ from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
++from vllm.renderers.inkling_encoding import CONTENT_TEXT, MESSAGE_MODEL
+ from vllm.renderers.inputs.preprocess import extract_prompt_components
+ from vllm.renderers.online_renderer import OnlineRenderer
+ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
+@@ -1636,6 +1637,70 @@ class SlotLMStrategy(NextTokenStrategy):
+         ]
+ 
+ 
++class _InklingReadPromptRequest(ReadPromptRequest):
++    """Inkling has no generation prompt: the model opens its own turn and picks
++    a channel (thinking, text or a tool call). A read instead leaves an empty
++    assistant text turn open, `<|message_model|><|content_text|>`, so the label
++    is the answer text's first token and reasoning is skipped. Reasoning is
++    off: the thinking-effort system line Inkling always renders is pinned to
++    "none", whatever the request's chat_template_kwargs say."""
++
++    def build_chat_params(
++        self,
++        default_template: str | None,
++        default_template_content_format: ChatTemplateContentFormatOption,
++    ) -> ChatParams:
++        return ChatParams(
++            chat_template=default_template,
++            chat_template_content_format=default_template_content_format,
++            chat_template_kwargs=merge_kwargs(
++                self.chat_template_kwargs,
++                dict(
++                    reasoning_effort="none",
++                    add_generation_prompt=False,
++                    continue_final_message=True,
++                ),
++            ),
++        )
++
++
++class InklingStrategy(NextTokenStrategy):
++    """Inkling 2 (InklingRenderer, no Jinja template). Each read is the first
++    token of an open assistant text turn; see _InklingReadPromptRequest. Text
++    only: reads pass images as `image_pil` parts, which the renderer rejects."""
++
++    def __init__(self, context: ReadContext):
++        super().__init__(context)
++        self.reply_open = self._generation_prompt()
++        self.modalities = frozenset()
++
++    def _generation_prompt(self) -> list[int]:
++        added = self._tokenizer().get_added_vocab()
++        if MESSAGE_MODEL not in added or CONTENT_TEXT not in added:
++            raise ValueError("Inkling's turn tokens are not in the vocabulary")
++        return [added[MESSAGE_MODEL], added[CONTENT_TEXT]]
++
++    def _read_request(
++        self, chat_template_kwargs: dict[str, Any] | None, cache_salt: str | None = None
++    ) -> ReadPromptRequest:
++        super()._read_request(chat_template_kwargs, cache_salt)  # thinking check
++        return _InklingReadPromptRequest(
++            chat_template_kwargs=chat_template_kwargs, cache_salt=cache_salt
++        )
++
++    async def _render(
++        self, read_request: ReadPromptRequest, messages: list[dict[str, Any]]
++    ) -> tuple[EngineInput, list[int]]:
++        engine_input, prompt_ids = await super()._render(
++            read_request, [*messages, {"role": "assistant", "content": ""}]
++        )
++        if prompt_ids[-len(self.reply_open) :] != self.reply_open:
++            raise StructuredDecisionError(
++                "the read prompt does not end in an open assistant text turn"
++            )
++        return engine_input, prompt_ids
++
++
+ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+     "ClefFlashForJointSchema": ClefFlashStrategy,
+     "ClefOmniForJointSchema": JointSchemaStrategy,
+@@ -1643,6 +1708,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+     "Gemma4ForCausalLM": NextTokenStrategy,
+     "Gemma4ForConditionalGeneration": NextTokenStrategy,
+     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
++    "Inkling2LoopForConditionalGeneration": InklingStrategy,
+     "Lfm2VlForConditionalGeneration": LiquidStrategy,
+     "Qwen3ForCausalLM": NextTokenStrategy,
+     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,

@@ -3289,3 +3289,97 @@ def test_disk_offload_reader_io_uring_requires_the_package(monkeypatch, tmp_path
         monkeypatch, path, "bf16", disk_offload=True, disk_offload_file=str(table)
     ).ngram_embedding
     assert not auto._readers  # auto falls back to preadv
+
+
+def _staged_bytes(embedding, num_tokens):
+    return embedding.staged_rows(num_tokens).view(torch.uint8).clone()
+
+
+@pytest.mark.parametrize("covers", ["all", "some"])
+def test_host_ngram_plan_stages_the_same_rows(monkeypatch, tmp_path, covers) -> None:
+    """Rows hashed and read on the host before the sync equal the synced ones;
+    padding tokens get row 0 when the host plan covers every real token."""
+    from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
+        HostNgramPlan,
+        stage_host_rows,
+    )
+
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    module = _make_ple_from_checkpoint(monkeypatch, path, "bf16", disk_offload=True)
+    embedding = module.ngram_embedding
+    # Three requests (3, 2 and 2 tokens) plus 1 padding token.
+    input_ids = torch.tensor([3, 9, 4, 1, 7, 12, 5, 0])
+    query_start_loc = torch.tensor([0, 3, 5, 7, 7])
+    ngram_context = torch.tensor([[0], [33], [21], [0]])
+    num_tokens = input_ids.numel()
+
+    stage_host_rows([(module, embedding)], input_ids, query_start_loc, ngram_context)
+    synced = _staged_bytes(embedding, num_tokens)
+
+    requests = [0, 1, 2] if covers == "all" else [0, 2]
+    spans = [(int(query_start_loc[r]), int(query_start_loc[r + 1])) for r in requests]
+    plan = HostNgramPlan(
+        input_ids=torch.cat([input_ids[a:b] for a, b in spans]),
+        query_start_loc=torch.tensor([0] + list(itertools_accumulate(b - a for a, b in spans))),
+        ngram_context=ngram_context[requests],
+        positions=torch.cat([torch.arange(a, b) for a, b in spans]),
+        covers_all=covers == "all",
+    )
+    for _, host in embedding._planes.values():
+        host.view(torch.uint8).fill_(0xAB)  # stale bytes must all be overwritten
+    stage_host_rows(
+        [(module, embedding)], input_ids, query_start_loc, ngram_context, plan
+    )
+    planned = _staged_bytes(embedding, num_tokens)
+    assert torch.equal(planned[:7], synced[:7])
+    if covers == "all":
+        row0 = _staged_bytes(embedding, num_tokens)[7:]
+        zero_ids = torch.zeros((1, embedding._host_ids.shape[1]), dtype=torch.long)
+        embedding.gather_host_rows_at(zero_ids, torch.arange(7, 8))
+        embedding.copy_host_rows(num_tokens)
+        assert torch.equal(row0, _staged_bytes(embedding, num_tokens)[7:])
+    else:
+        assert torch.equal(planned[7:], synced[7:])
+
+
+def itertools_accumulate(values):
+    from itertools import accumulate as _acc
+
+    return list(_acc(values))
+
+
+def test_host_ngram_plan_takes_only_prompt_tokens() -> None:
+    import numpy as np
+
+    from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+
+    state = SimpleNamespace(
+        _prefill_tokens={
+            7: np.arange(100, 110),  # mid-prefill chunk
+            3: np.arange(200, 204),  # decoding: past its prefill
+            5: np.arange(300, 306),  # prefill chunk with draft tokens (never)
+            9: np.arange(400, 402),  # first chunk, context is EOS
+        },
+        ngram_context_len=2,
+        ngram_eos_token_id=-1,
+    )
+    batch = SimpleNamespace(
+        num_reqs=4,
+        num_draft_tokens_per_req=np.array([0, 0, 2, 0]),
+        query_start_loc_np=np.array([0, 4, 5, 8, 10]),
+        num_scheduled_tokens=np.array([4, 1, 3, 2]),
+        idx_mapping_np=np.array([7, 3, 5, 9]),
+        num_computed_tokens_np=np.array([3, 4, 0, 0]),
+    )
+    plan = Qwen4ExpModelState._host_ngram_plan(state, batch)
+    assert plan is not None and not plan.covers_all
+    assert plan.input_ids.tolist() == [103, 104, 105, 106, 400, 401]
+    assert plan.query_start_loc.tolist() == [0, 4, 6]
+    assert plan.ngram_context.tolist() == [[101, 102], [-1, -1]]
+    assert plan.positions.tolist() == [0, 1, 2, 3, 8, 9]
+
+    only_prefill = SimpleNamespace(**{**vars(batch), "num_reqs": 1})
+    assert Qwen4ExpModelState._host_ngram_plan(state, only_prefill).covers_all
+    state._prefill_tokens = {}
+    assert Qwen4ExpModelState._host_ngram_plan(state, batch) is None

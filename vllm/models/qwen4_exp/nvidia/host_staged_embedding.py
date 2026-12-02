@@ -58,7 +58,9 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         self._host_ids = torch.empty(
             rows, dtype=torch.long, device="cpu", pin_memory=self._pin_memory
         )
-        # The step sync completes the previous H2D before we reuse these buffers.
+        # The step sync completes the previous H2D before we reuse these buffers;
+        # paths that stage without it wait on this event instead.
+        self._copy_done: torch.cuda.Event | None = None
         self._planes: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         for name in ("weight", "weight_scale") if self._nvfp4 else ("weight",):
             plane = getattr(self, name)
@@ -89,8 +91,21 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
 
     def stage_rows(self, num_tokens: int) -> None:
         self._gather_host_rows(self._host_ids[:num_tokens])
+        self.copy_host_rows(num_tokens)
+
+    def copy_host_rows(self, num_tokens: int) -> None:
+        """Queue the H2D copy of the first `num_tokens` host rows."""
         for staging, host in self._planes.values():
             self._copy(staging[:num_tokens], host[:num_tokens])
+        if self._pin_memory:
+            if self._copy_done is None:
+                self._copy_done = torch.cuda.Event()
+            self._copy_done.record()
+
+    def wait_host_rows_free(self) -> None:
+        """Block until the device has copied the last host rows we queued."""
+        if self._copy_done is not None:
+            self._copy_done.synchronize()
 
     @abstractmethod
     def _gather_host_rows(self, ids: torch.Tensor) -> None:

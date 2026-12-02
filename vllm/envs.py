@@ -139,6 +139,8 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_FLASHINFER_MOE_FUSED_FINALIZE: bool = False
+    VLLM_PLE_HOST_IDS: bool = True
+    VLLM_PLE_HOST_IDS_CHECK: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
@@ -1802,6 +1804,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so logits differ run to run (0.1-0.5 nats on Qwen4Exp prompt scoring).
     # Off (the default here, as SGLang's SGLANG_FLASHINFER_MOE_FUSED_FINALIZE)
     # runs the deterministic unfused finalize.
+    # Qwen4Exp host-staged PLE (disk / host-memory tables): hash prompt tokens'
+    # n-gram ids on the CPU and read their rows before the step's stream sync,
+    # so the read overlaps the previous step instead of stalling the GPU.
+    "VLLM_PLE_HOST_IDS": lambda: (
+        os.getenv("VLLM_PLE_HOST_IDS", "1").lower() in ("true", "1")
+    ),
+    # Also hash those tokens on the GPU and fail on any difference (testing).
+    "VLLM_PLE_HOST_IDS_CHECK": lambda: (
+        os.getenv("VLLM_PLE_HOST_IDS_CHECK", "0").lower() in ("true", "1")
+    ),
     "VLLM_FLASHINFER_MOE_FUSED_FINALIZE": lambda: (
         os.getenv("VLLM_FLASHINFER_MOE_FUSED_FINALIZE", "False").lower()
         in ("true", "1")

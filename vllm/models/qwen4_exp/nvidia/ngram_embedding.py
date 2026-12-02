@@ -3,6 +3,7 @@
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
 import mmap
+from dataclasses import dataclass
 import os
 from collections.abc import Iterable
 
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
@@ -221,11 +223,23 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             return None
         return PageReader(path, row_bytes, 0, 0, self.org_vocab_size)
 
-    def _gather_host_rows(self, ids: torch.Tensor) -> None:
+    # Rows of host-known tokens can be read before the step's stream sync.
+    supports_host_ids: bool = True
+
+    def gather_host_rows_at(self, ids: torch.Tensor, positions: torch.Tensor) -> None:
+        """Fill the host rows of the tokens at `positions` with rows `ids`."""
+        self._gather_host_rows(ids, positions)
+
+    def _gather_host_rows(
+        self, ids: torch.Tensor, positions: torch.Tensor | None = None
+    ) -> None:
         num_tokens = ids.shape[0]
         if not self._fds:
             for _, host in self._planes.values():
-                host[:num_tokens].view(torch.uint8).zero_()
+                if positions is None:
+                    host[:num_tokens].view(torch.uint8).zero_()
+                else:
+                    host.view(torch.uint8)[positions] = 0
             return
         ids, inverse = ids.flatten().unique(return_inverse=True)
         if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
@@ -240,8 +254,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 reader.gather(ids.numpy(), rows.numpy())
             else:
                 self._read_rows(name, shard, local, rows)
-            out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
-            torch.index_select(rows, 0, inverse, out=out)
+            if positions is None:
+                out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+                torch.index_select(rows, 0, inverse, out=out)
+            else:
+                picked = rows[inverse].view(num_tokens, -1, rows.shape[1])
+                host.view(torch.uint8)[positions] = picked
 
     def _read_rows(
         self,
@@ -644,8 +662,51 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 heads_per_ngram=self.heads_per_ngram,
                 output=output,
             )
-        input_ids = input_ids.long()
+        return self._ngram_ids_reference(
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+        )
+
+    def compute_ngram_ids_host(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+    ) -> torch.Tensor:
+        """compute_ngram_ids on CPU tensors, for tokens the host already knows."""
+        buffers = getattr(self, "_host_hash_buffers", None)
+        if buffers is None:
+            buffers = tuple(
+                t.detach().to("cpu", copy=True)
+                for t in (
+                    self.layer_multipliers,
+                    self.ngram_heads_vocab_sizes,
+                    self.ngram_heads_offsets,
+                )
+            )
+            self._host_hash_buffers = buffers
+        return self._ngram_ids_reference(
+            input_ids, query_start_loc, ngram_context, *buffers
+        )
+
+    def _ngram_ids_reference(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+        layer_multipliers: torch.Tensor,
+        ngram_heads_vocab_sizes: torch.Tensor,
+        ngram_heads_offsets: torch.Tensor,
+    ) -> torch.Tensor:
+        """The torch reference of the ple_ngram_ids kernel."""
+        input_ids = input_ids.reshape(-1).long()
         query_start_loc = query_start_loc.long()
+        num_reqs = query_start_loc.numel() - 1
+        num_tokens = input_ids.shape[0]
         positions = torch.arange(num_tokens, device=input_ids.device, dtype=torch.int64)
         packed = torch.full(
             (num_reqs, num_tokens),
@@ -683,13 +744,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         for ngram in range(2, self.ngram_size + 1):
             start = (ngram - 2) * self.heads_per_ngram
             end = start + self.heads_per_ngram
-            mixed = shifted[0] * self.layer_multipliers[0]
+            mixed = shifted[0] * layer_multipliers[0]
             for index in range(1, ngram):
                 mixed = torch.bitwise_xor(
-                    mixed, shifted[index] * self.layer_multipliers[index]
+                    mixed, shifted[index] * layer_multipliers[index]
                 )
-            sizes = self.ngram_heads_vocab_sizes[start:end]
-            offsets = self.ngram_heads_offsets[start:end]
+            sizes = ngram_heads_vocab_sizes[start:end]
+            offsets = ngram_heads_offsets[start:end]
             ids = torch.remainder(mixed.unsqueeze(-1), sizes) + offsets
             id_blocks.append(ids[request_indices, adjusted_columns])
         return torch.cat(id_blocks, dim=-1)
@@ -847,23 +908,114 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         return loaded
 
 
+def _check_host_ids(
+    module: "Qwen4ExpNGramEmbedding",
+    host_ids: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    host_plan: "HostNgramPlan",
+) -> None:
+    """VLLM_PLE_HOST_IDS_CHECK: the host hash must match the step's own ids."""
+    with gpu_sync_allowed():
+        device_ids = module.compute_ngram_ids(
+            input_ids, query_start_loc, ngram_context
+        ).cpu()[host_plan.positions]
+    bad = (device_ids != host_ids).any(dim=1)
+    if bad.any():
+        first = int(bad.nonzero()[0])
+        raise RuntimeError(
+            f"PLE host n-gram ids differ from the step's on {int(bad.sum())} of "
+            f"{bad.numel()} tokens (first at step position "
+            f"{int(host_plan.positions[first])}: host {host_ids[first].tolist()} vs "
+            f"device {device_ids[first].tolist()})"
+        )
+
+
+def _complement(positions: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Token positions in [0, num_tokens) that are not in `positions`."""
+    rest = torch.ones(num_tokens, dtype=torch.bool)
+    rest[positions] = False
+    return rest.nonzero().flatten()
+
+
+@dataclass
+class HostNgramPlan:
+    """Tokens of a step whose ids the host can hash without the GPU.
+
+    Prompt (prefill) tokens are known on the host when the request is added;
+    tokens sampled or drafted on the GPU are not.
+    """
+
+    # The host-known tokens as their own batch: ids, request boundaries and
+    # each request's n-gram context (EOS before the first token).
+    input_ids: torch.Tensor
+    query_start_loc: torch.Tensor
+    ngram_context: torch.Tensor
+    # Where those tokens sit in the step's (padded) token order.
+    positions: torch.Tensor
+    # Every real token is host-known: no GPU ids, no stream sync.
+    covers_all: bool
+
+
 def stage_host_rows(
     modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    host_plan: HostNgramPlan | None = None,
 ) -> None:
-    """Stage host-side PLE rows for one step behind one stream sync.
+    """Stage host-side PLE rows for one step.
 
-    The ids hash this step's tokens, which the previous step samples on the
-    GPU, so the host read has to wait for them.
+    Tokens the previous step samples on the GPU need its result, so their ids
+    are read behind one stream sync. Host-known tokens (`host_plan`) are hashed
+    and read before it, while the GPU still runs the previous step; when they
+    are all the tokens there is no sync at all.
     """
     num_tokens = input_ids.shape[0]
+    if host_plan is not None and not all(
+        getattr(embedding, "supports_host_ids", False) for _, embedding in modules
+    ):
+        host_plan = None
+    if host_plan is not None:
+        logger.info_once(
+            "PLE n-gram ids of prompt tokens are hashed and read on the host "
+            "before the step's stream sync"
+        )
+        for module, embedding in modules:
+            ids = module.compute_ngram_ids_host(
+                host_plan.input_ids, host_plan.query_start_loc, host_plan.ngram_context
+            )
+            if envs.VLLM_PLE_HOST_IDS_CHECK:
+                _check_host_ids(
+                    module, ids, input_ids, query_start_loc, ngram_context, host_plan
+                )
+            embedding.wait_host_rows_free()
+            embedding.gather_host_rows_at(ids, host_plan.positions)
+        if host_plan.covers_all:
+            # CUDA graph padding tokens get row 0: valid bytes, output unused.
+            padding = _complement(host_plan.positions, num_tokens)
+            for _, embedding in modules:
+                if padding.numel():
+                    heads = embedding._host_ids.shape[1]
+                    zeros = torch.zeros((padding.numel(), heads), dtype=torch.long)
+                    embedding.gather_host_rows_at(zeros, padding)
+                embedding.copy_host_rows(num_tokens)
+            return
     for module, embedding in modules:
         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
         embedding.copy_ids_to_host(ids)
     if input_ids.device.type != "cpu":
         with gpu_sync_allowed():
             torch.accelerator.current_stream().synchronize()
+    if host_plan is None:
+        for _, embedding in modules:
+            embedding.stage_rows(num_tokens)
+        return
+    # Only the tokens the host could not hash are read after the sync.
+    rest_positions = _complement(host_plan.positions, num_tokens)
     for _, embedding in modules:
-        embedding.stage_rows(num_tokens)
+        embedding.gather_host_rows_at(
+            embedding._host_ids[:num_tokens][rest_positions], rest_positions
+        )
+        embedding.copy_host_rows(num_tokens)

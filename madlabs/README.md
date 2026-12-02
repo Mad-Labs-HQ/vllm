@@ -1,4 +1,4 @@
-# Mad Labs vLLM trunk: upstream main 56d157506 + 7 patches
+# Mad Labs vLLM trunk: upstream main 56d157506 + 12 patches
 
 Branch `madlabs/main` is upstream vllm-project/vllm **main at `56d1575063`**
 (2026-12-01, `0.34.1rc1.dev464+g56d157506`) plus one commit per patch, in
@@ -32,6 +32,11 @@ This line replaces three earlier sources:
 | 14-gdn-state-index-bounds | fla/ops/{fused_recurrent,fused_sigmoid_gating}.py | out-of-pool GDN state index → Xid 31 FAULT_PDE engine kill (05's asserts compile out) | unchanged | Qwen3.8 GDN + spec decode at high KV pressure; depends on 05 |
 | 15-logprob-token-ids-512 | sampling_params.py | a structured read with more label token ids than the cap is rejected | cap raised 128 → 256 upstream (#63114); 512 still ours | DiffusionGemma decision study (many-option reads) |
 | 16-systemone-inkling2 | entrypoints/openai/decisions/strategies.py | `/v1/systemone` and `/v1/decisions` answer 501 for Inkling-2-Mini (not in READ_STRATEGIES); reads at effort "none" | no Inkling strategy upstream | Inkling-2-Mini System One traffic |
+| 17-engram-disk-offload-file | config/engram.py, models/qwen4_exp/nvidia/ngram_embedding.py | engram `disk_offload` reads PLE rows from whatever file backs the checkpoint, i.e. NFS for our Flash-Next/ThinkingCap checkpoints; `disk_offload_file` serves them from a raw row-major table on local NVMe (the SSD-Stream overlay's `ple/layer-0.bin`, shared with SGLang) | no equivalent upstream | ThinkingCap/Flash-Next on vLLM with the PLE table off GPU and host memory |
+| 18-nixl-file-kv-tier | v1/kv_offload/tiering/{factory.py,nixl_file/} | no NIXL-to-file secondary tier for the OffloadingConnector (NIXL only for P/D, p2p, obj); `nixl_file` writes CPU-tier chunks to NVMe through a NIXL POSIX (io_uring) or GDS_MT agent, fs-tier file naming, LRU under `max_bytes` with lookup pinning | no NIXL file tier upstream | ThinkingCap disk KV tier (/mnt/nixl-l3/vllm-kv) |
+| 19-moe-deterministic-finalize | envs.py, fused_moe/experts/flashinfer_cutlass_moe.py | FlashInfer CUTLASS MoE fuses the top-k finalize into GEMM2 with float atomics, so identical requests score differently every run (0.47 nats at 68 tokens on Qwen4Exp); `VLLM_FLASHINFER_MOE_FUSED_FINALIZE` defaults off, as SGLang | upstream passes no flag (fused) | any deterministic scoring: System One, NLL evals |
+| 20-kv-offload-model-identity | v1/kv_offload/{config,file_mapper}.py, offloading/config.py | persisted KV namespaces ignored hf_overrides, quantization and the checkpoint's files, so a rope override (YaRN) or in-place weight swap restored KV computed under the old model | unchanged | every fs/nixl_file tier deploy |
+| 21-systemone-qwen4exp | entrypoints/openai/decisions/strategies.py | `/v1/systemone` and `/v1/decisions` answer 501 for Qwen4Exp (Flash-Next, ThinkingCap); NextTokenStrategy with thinking off | no Qwen4Exp strategy upstream | ThinkingCap System One traffic on vLLM |
 
 Commit bodies give the full defect, fix and port notes for each patch.
 Numbering keeps the ids patches had before; 16 was `15-systemone-inkling2`

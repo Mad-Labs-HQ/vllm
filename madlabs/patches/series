@@ -5,3 +5,8 @@
 14-gdn-state-index-bounds.diff
 15-logprob-token-ids-512.diff
 16-systemone-inkling2.diff
+17-engram-disk-offload-file.diff
+18-nixl-file-kv-tier.diff
+19-moe-deterministic-finalize.diff
+20-kv-offload-model-identity.diff
+21-systemone-qwen4exp.diff

@@ -1,0 +1,103 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+index a45df33eac72e949b869ede4ec653074349e1cf6..f4ffde41054eca9a0030a15cd7938b71d5b66676 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Translate vLLM KV cache metadata for native offloading backends."""
+ 
+-from typing import TYPE_CHECKING
++from typing import Any, TYPE_CHECKING
+ 
+ from vllm.utils.math_utils import cdiv, round_up
+ from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+@@ -72,6 +72,36 @@ def get_sliding_window_size_in_chunks(
+     return None
+ 
+ 
++def offload_model_identity(model_config: Any) -> str:
++    """Hash what determines a prefix's KV bytes beyond the model name and KV
++    dtype: hf_overrides, quantization, revision and, for a local checkpoint,
++    its config.json, weight index and the name/size/mtime of each weight file
++    (so requantizing or swapping weights in place gets a new namespace)."""
++    import hashlib
++    import json
++    import os
++
++    ident: dict[str, Any] = {
++        "hf_overrides": getattr(model_config, "hf_overrides", None),
++        "quantization": getattr(model_config, "quantization", None),
++        "revision": getattr(model_config, "revision", None),
++    }
++    root = getattr(model_config, "model", None)
++    if isinstance(root, str) and os.path.isdir(root):
++        files = {}
++        for name in sorted(os.listdir(root)):
++            path = os.path.join(root, name)
++            if name in ("config.json", "model.safetensors.index.json"):
++                with open(path, "rb") as f:
++                    files[name] = hashlib.sha256(f.read()).hexdigest()
++            elif name.endswith(".safetensors"):
++                st = os.stat(path)
++                files[name] = [st.st_size, int(st.st_mtime)]
++        ident["checkpoint"] = files
++    canonical = json.dumps(ident, sort_keys=True, default=str)
++    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
++
++
+ def build_offloading_config(
+     vllm_config: "VllmConfig",
+     kv_cache_config: "KVCacheConfig",
+@@ -274,6 +304,7 @@ def build_offloading_config(
+             name=vllm_config.model_config.model,
+             dtype=str(cache_dtype).removeprefix("torch."),
+             max_model_len=vllm_config.model_config.max_model_len,
++            identity=offload_model_identity(vllm_config.model_config),
+         ),
+         cache=OffloadingCacheConfig(
+             tokens_per_hash=tokens_per_hash,
+diff --git a/vllm/v1/kv_offload/config.py b/vllm/v1/kv_offload/config.py
+index 8f2a1f40fe9965b623aba6883ddfc5f605ee6fe8..f9d3df0d846674fab98539b4e96f18f76d704f18 100644
+--- a/vllm/v1/kv_offload/config.py
++++ b/vllm/v1/kv_offload/config.py
+@@ -74,6 +74,11 @@ class OffloadingModelConfig:
+     dtype: str
+     # Longest request the engine accepts, in tokens. 0 when not known.
+     max_model_len: int = 0
++    # What else decides the KV bytes for a given prefix beyond name and dtype:
++    # hf_overrides (e.g. a rope rescale), quantization and the checkpoint's
++    # files. Part of the storage namespace, so persisted KV computed under a
++    # different model never answers a lookup. None when not computed.
++    identity: str | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/vllm/v1/kv_offload/file_mapper.py b/vllm/v1/kv_offload/file_mapper.py
+index 1ae0d2d1fb07014a31e499ca1f9dc5097be244e8..918a43cae743e9527224d1ab7fe1894513115fdf 100644
+--- a/vllm/v1/kv_offload/file_mapper.py
++++ b/vllm/v1/kv_offload/file_mapper.py
+@@ -38,6 +38,7 @@ class FileMapper:
+         parallel_agnostic: bool = False,
+         replicated_layout: bool = False,
+         canonical_format: str | None = None,
++        model_identity: str | None = None,
+     ):
+         """Initialize the file mapper. Each worker constructs its own, but
+         `config.json` is shared across workers since rank lives outside the hash.
+@@ -71,6 +72,8 @@ class FileMapper:
+         # identity participates in the storage namespace.
+         if canonical_format is not None:
+             self.fields["canonical_format"] = canonical_format
++        if model_identity is not None:
++            self.fields["model_identity"] = model_identity
+         self.base_path: str = self._compute_base_path(root_dir, self.fields)
+ 
+     @classmethod
+@@ -113,6 +116,7 @@ class FileMapper:
+             ),
+             replicated_layout=(parallel_agnostic and config.replicated_layout),
+             canonical_format=canonical_format,
++            model_identity=config.model.identity,
+         )
+ 
+     def get_file_name(self, key: OffloadKey) -> str:

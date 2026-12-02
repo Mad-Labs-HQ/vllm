@@ -1,0 +1,16 @@
+diff --git a/vllm/entrypoints/openai/decisions/strategies.py b/vllm/entrypoints/openai/decisions/strategies.py
+index c5a6048deac6bf091bf25e5870f61c7d7ea4566c..4a28aa6e5ed69bb05732029185882c8c3f64a7fa 100644
+--- a/vllm/entrypoints/openai/decisions/strategies.py
++++ b/vllm/entrypoints/openai/decisions/strategies.py
+@@ -1714,6 +1714,11 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
+     "Qwen3_5ForSlotDecision": SlotLMStrategy,
+     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
++    # Qwen3.8 Flash-Next / ThinkingCap. With thinking off the template ends the
++    # generation prompt in an empty think block, so the label is the reply's
++    # first token, as for Qwen3.5; reasoning_effort only renders with thinking.
++    "Qwen4ExpForCausalLM": NextTokenStrategy,
++    "Qwen4ExpForConditionalGeneration": NextTokenStrategy,
+     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
+ }
+ 

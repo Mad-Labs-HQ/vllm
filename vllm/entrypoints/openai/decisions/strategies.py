@@ -1714,6 +1714,11 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
+    # Qwen3.8 Flash-Next / ThinkingCap. With thinking off the template ends the
+    # generation prompt in an empty think block, so the label is the reply's
+    # first token, as for Qwen3.5; reasoning_effort only renders with thinking.
+    "Qwen4ExpForCausalLM": NextTokenStrategy,
+    "Qwen4ExpForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
 }
 

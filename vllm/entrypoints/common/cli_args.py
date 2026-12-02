@@ -115,6 +115,14 @@ class BaseFrontendArgs:
     Completions, Responses, Anthropic Messages and `/tokenize` APIs; efforts
     not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
+    decision_reads_config: str | None = None
+    """Path of a JSON reads config for `/v1/systemone` (SGLang's
+    `--decision-reads-config`): `default_reads`, how questions are read when a
+    request sends no `x_read_setup` (`choice_orders`, `choice_max_orders`,
+    `choice_name_variants`, `noul_orders`, `noul_case_variants`), and
+    `max_choice_orders`, the most orders a choice question may be read in.
+    Without it, questions get a single read and requests may ask for up to 8
+    orders."""
     response_role: str = "assistant"
     """The role name to return if `request.add_generation_prompt=true`."""
     return_tokens_as_token_ids: bool = False

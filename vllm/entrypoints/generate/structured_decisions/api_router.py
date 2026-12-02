@@ -21,6 +21,7 @@ from vllm.renderers.chat_utils import load_chat_template
 from vllm.tasks import SupportedTask
 
 from .protocol import StructuredDecisionRequest
+from .reads import load_config
 from .serving import ServingStructuredDecisions
 
 router = APIRouter()
@@ -68,6 +69,12 @@ def init_structured_decisions_state(
     supported_tasks: tuple[SupportedTask, ...],
     default_chat_template_kwargs: dict[str, Any],
 ):
+    # Read first, as SGLang does, so a bad config stops the server at startup.
+    path = getattr(args, "decision_reads_config", None)
+    try:
+        reads_config = load_config(path)
+    except (OSError, ValueError) as e:  # msgspec's errors are ValueErrors
+        raise ValueError(f"--decision-reads-config {path}: {e}") from e
     strategy = init_decisions_state(
         engine_client,
         state,
@@ -79,7 +86,10 @@ def init_structured_decisions_state(
     )
     state.serving_structured_decisions = (
         ServingStructuredDecisions(
-            state.openai_serving_models, strategy, request_logger=request_logger
+            state.openai_serving_models,
+            strategy,
+            request_logger=request_logger,
+            reads_config=reads_config,
         )
         if strategy is not None
         else None

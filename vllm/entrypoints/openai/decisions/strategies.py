@@ -24,7 +24,7 @@ from PIL import Image
 import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.generate.label_reads import next_token_label_reads
+from vllm.entrypoints.generate.label_reads import LabelRead, next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
@@ -153,6 +153,10 @@ class ReadStrategy(ABC):
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
     joint_reads: bool = False
+    #: Whether a read scores the question type's label tokens as the reply's
+    #: first token, so /v1/systemone's x_read_setup can read a question in
+    #: several orders and with variant tokens (read_tokens, variant_token_id).
+    label_reads: ClassVar[bool] = False
 
     def __init__(self, context: ReadContext):
         self.context = context
@@ -276,6 +280,7 @@ class NextTokenStrategy(ReadStrategy):
 
     #: Images are shrunk to at most this many pixels before the processor.
     max_image_pixels: ClassVar[int | None] = None
+    label_reads: ClassVar[bool] = True
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -469,6 +474,57 @@ class NextTokenStrategy(ReadStrategy):
             read.cache_write_tokens = result.num_cache_creation_tokens or 0
         return read
 
+    async def _render_questions(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        cache_salt: str | None,
+        media: Mapping[str, Sequence[str]] | None,
+    ) -> list[tuple[EngineInput, list[int]]]:
+        """Each question's read prompt, with the prompt's ids."""
+        read_request = self._read_request(chat_template_kwargs, cache_salt)
+        image_parts = await self._image_parts((media or {}).get("image", ()))
+        contents = [self._content(state, q) for q in questions]
+        return await self._prompts(read_request, contents, instructions, image_parts)
+
+    async def _run_reads(
+        self,
+        rendered: list[tuple[EngineInput, list[int]]],
+        token_ids: list[list[int]],
+        request_id: str,
+        *,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None,
+        trace_headers: Mapping[str, str] | None,
+    ) -> list[LabelRead]:
+        """One engine request per rendered prompt, scoring `token_ids[i]` as
+        the first token of prompt i's reply, all at once."""
+        engine_inputs, params = [], []
+        for ids, (engine_input, prompt_ids) in zip(token_ids, rendered):
+            engine_inputs.append(self._read_input(engine_input, prompt_ids))
+            params.append(self._sampling_params(ids, prompt_ids))
+
+        await self._warm_shared_prefix(
+            [prompt_ids for _, prompt_ids in rendered],
+            request_id,
+            lora_request=lora_request,
+            priority=priority,
+            cache_salt=cache_salt,
+            trace_headers=trace_headers,
+        )
+        return await next_token_label_reads(
+            self.context.engine_client,
+            engine_inputs,
+            params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+        )
+
     async def read(
         self,
         questions: list[Question],
@@ -483,45 +539,69 @@ class NextTokenStrategy(ReadStrategy):
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
     ) -> list[QuestionRead]:
-        ctx = self.context
-        read_request = self._read_request(chat_template_kwargs, cache_salt)
-        image_parts = await self._image_parts((media or {}).get("image", ()))
-
-        contents = [self._content(state, q) for q in questions]
-        rendered = await self._prompts(
-            read_request, contents, instructions, image_parts
+        rendered = await self._render_questions(
+            questions, instructions, state, chat_template_kwargs, cache_salt, media
         )
-
-        slots, engine_inputs, params = [], [], []
-        for q, (engine_input, prompt_ids) in zip(questions, rendered):
-            slots.append(self._label_groups(q))
-            engine_inputs.append(self._read_input(engine_input, prompt_ids))
-            params.append(
-                self._sampling_params([i for ids in slots[-1] for i in ids], prompt_ids)
-            )
-
-        await self._warm_shared_prefix(
-            [prompt_ids for _, prompt_ids in rendered],
+        slots = [self._label_groups(q) for q in questions]
+        label_reads = await self._run_reads(
+            rendered,
+            [[i for ids in groups for i in ids] for groups in slots],
             request_id,
             lora_request=lora_request,
             priority=priority,
             cache_salt=cache_salt,
             trace_headers=trace_headers,
         )
-        label_reads = await next_token_label_reads(
-            ctx.engine_client,
-            engine_inputs,
-            params,
-            request_id,
-            lora_request=lora_request,
-            trace_headers=trace_headers,
-            priority=priority,
-        )
-
         return [
             self._question_read(r.result, groups, r.logprobs)
             for groups, r in zip(slots, label_reads)
         ]
+
+    async def read_tokens(
+        self,
+        questions: list[Question],
+        token_ids: list[list[int]],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+    ) -> list[LabelRead]:
+        """Like read, but each question is a read as shown (its options in any
+        order, under any of its type's labels), and read i returns the
+        full-vocabulary logprob of each of `token_ids[i]` as the reply's first
+        token, in that order. For /v1/systemone's read setups."""
+        rendered = await self._render_questions(
+            questions, instructions, state, chat_template_kwargs, cache_salt, media
+        )
+        return await self._run_reads(
+            rendered,
+            token_ids,
+            request_id,
+            lora_request=lora_request,
+            priority=priority,
+            cache_salt=cache_salt,
+            trace_headers=trace_headers,
+        )
+
+    def variant_token_id(self, text: str, whole: bool) -> int | None:
+        """The token `text` adds as the reply's first token, after the same
+        generation prompt as every label: with `whole`, only when `text` is
+        exactly that one token, else the first token it starts with. None when
+        it adds no such token. SGLang's label_token_id and first_token_id."""
+        tokenizer = self._tokenizer()
+        tail = self.tail
+        ids = tokenizer.encode(tokenizer.decode(tail) + text, add_special_tokens=False)
+        if ids[: len(tail)] != tail or len(ids) <= len(tail):
+            return None
+        if whole and len(ids) != len(tail) + 1:
+            return None
+        return ids[len(tail)]
 
 
 class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
@@ -529,6 +609,8 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
     one question, or with read_joint one canvas of questions."""
 
     modalities = frozenset({"image"})
+    # Labels are read at the canvas's first slot, after the thought.
+    label_reads: ClassVar[bool] = False
 
     THOUGHT = "<|channel>thought\n<channel|>"
     END_OF_TURN = "<turn|>"
@@ -777,6 +859,8 @@ class LiquidStrategy(NextTokenStrategy):
 
     # runner.py bounds every picture at 1024 x 1024 pixels before the processor.
     max_image_pixels = 1024 * 1024
+    # Its trained codes and forms, not the question types' labels, are scored.
+    label_reads: ClassVar[bool] = False
 
     def render_state(self, state: Any) -> str:
         if state is None:
@@ -1465,6 +1549,8 @@ class D3Strategy(ReadStrategy):
 class SlotLMStrategy(NextTokenStrategy):
     """Slot-readout models: one PrefixLM request per question on `slot_prompt`."""
 
+    # The trained slot prompt is read once, at its slot labels.
+    label_reads: ClassVar[bool] = False
     MAX_SCORE_LEVELS = 10
     #: The most options the checkpoint was trained to read in one question.
     MAX_OPTIONS = 255

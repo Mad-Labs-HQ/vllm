@@ -37,8 +37,12 @@ class BaseServingDecisions(BaseServing):
         self.strategy = strategy
         self.limits = strategy.limits()
 
-    def _admit(self, questions: list[Question], joint: bool) -> bool:
-        """Admits the reads and returns whether they read jointly."""
+    def _admit(
+        self, questions: list[Question], joint: bool, num_requests: int | None = None
+    ) -> bool:
+        """Admits the reads and returns whether they read jointly.
+        `num_requests` overrides the strategy's count of engine requests, for
+        a /v1/systemone read setup that reads a question several times."""
         if joint and not self.strategy.joint_reads:
             raise StructuredDecisionError(
                 "joint: this model reads each question on its own; "
@@ -48,6 +52,8 @@ class BaseServingDecisions(BaseServing):
         joint = joint and len(questions) > 1
         self.strategy.context.engine_client.check_admission(
             self.strategy.num_requests(questions, joint=joint)
+            if num_requests is None
+            else num_requests
         )
         return joint
 

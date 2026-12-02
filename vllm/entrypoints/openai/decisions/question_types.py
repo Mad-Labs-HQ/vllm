@@ -65,13 +65,17 @@ class QuestionType(ABC):
     def reply_line(self, label: str, option: Option) -> str:
         return f"{label}: {option.text}"
 
+    def reply(self, question: Question) -> str:
+        """The reply instruction, the last line of the question."""
+        return self.reply_instruction
+
     def body(self, question: Question) -> str:
         """The options and the reply instruction, after the question's heading."""
         lines = [
             self.reply_line(label, o)
             for label, o in zip(question.labels, question.options)
         ]
-        lines.append(self.reply_instruction)
+        lines.append(self.reply(question))
         return "\n".join(lines)
 
     def prompt(self, question: Question) -> str:
@@ -207,6 +211,12 @@ class NoulQuestion(QuestionType):
         # A side without a description still shows its label. Without the
         # label in the prompt, models answer "Yes" or "No" instead.
         return f"{label}: {option.description}" if option.description else label
+
+    def reply(self, question: Question) -> str:
+        # The labels in the order shown: "yes or no", or "no or yes" in the
+        # reversed read of a /v1/systemone read setup with noul_orders 2.
+        first, second = question.labels
+        return f"Answer with {first} or {second} only."
 
     def answer(
         self, question: Question, probs: list[float], label_mass: float

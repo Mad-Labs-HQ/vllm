@@ -5,11 +5,34 @@
 import time
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, StrictBool, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    model_validator,
+)
 
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.utils import random_uuid
+
+# x_read_setup is SGLang's System One extension, with SGLang's field names,
+# types and meanings (sglang entrypoints/systemone).
+
+
+class SystemOneReadSetup(BaseModel):
+    """How to read each question, as the server's reads config names the fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    choice_orders: Literal["rotations", "williams"]
+    # A number of orders, or "all" for one per option.
+    choice_max_orders: PositiveInt | Literal["all"]
+    choice_name_variants: bool
+    noul_orders: int = Field(ge=1, le=2)
+    noul_case_variants: bool
 
 
 class QuestionSpec(OpenAIBaseModel):
@@ -42,6 +65,14 @@ class StructuredDecisionRequest(OpenAIBaseModel):
     joint: StrictBool = Field(
         default=False,
         description="Answer the questions jointly; diffusion models only.",
+    )
+    x_read_setup: SystemOneReadSetup | None = Field(
+        default=None,
+        description=(
+            "How to read every question: choice option orders, label variants "
+            "and noul orders. Without it, the server's default reads "
+            "(--decision-reads-config), else a single read."
+        ),
     )
     cache_salt: str | None = Field(
         default=None,

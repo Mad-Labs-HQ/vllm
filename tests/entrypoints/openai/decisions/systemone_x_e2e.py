@@ -21,9 +21,13 @@ import traceback
 import urllib.error
 import urllib.request
 
-# Answers of the same prompts may differ by this much between requests (batch
-# composition); identical prompts on an idle server usually agree exactly.
-TOLERANCE = 1e-3
+# Probabilities of two separate requests are compared with this much slack:
+# a request's reads reach the engine as separate calls and may run in one
+# step or several, and the kernels' numerics depend on the batch they run in
+# (autotuned GEMM tactics by size, MoE expert grouping). On ThinkingCap,
+# repeats of one request moved by up to 0.065 between groupings (2026-12-02),
+# with or without host-hashed PLE ids.
+TOLERANCE = 0.1
 
 RAW = {
     "choice_orders": "rotations",

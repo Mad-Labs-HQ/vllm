@@ -59,6 +59,13 @@ class EngramConfig:
     serve its table from a copy on local NVMe, e.g. an SGLang SSD-Stream
     overlay's `ple/layer-0.bin`. The file must be exactly rows x row bytes."""
 
+    disk_offload_reader: Literal["auto", "io_uring", "preadv"] = "auto"
+    """How disk_offload_file rows are read. `io_uring` batches every distinct
+    row of a step through sglang-ssd-stream's PageReader (queue depth 256,
+    GIL released); `preadv` issues one syscall per row from Python (14x slower
+    on cold pages, ~25% on cached ones). `auto` uses io_uring when the
+    package is installed."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""

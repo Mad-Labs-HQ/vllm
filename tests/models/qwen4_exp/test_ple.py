@@ -1251,6 +1251,7 @@ def _make_ple_from_checkpoint(
     device: str = "cpu",
     load: bool = True,
     disk_offload_file: str | None = None,
+    disk_offload_reader: str = "auto",
 ) -> Qwen4ExpNGramEmbedding:
     """Build a two-head PLE embedding and load `path` through file-backed views.
 
@@ -1269,6 +1270,7 @@ def _make_ple_from_checkpoint(
             cpu_offload=cpu_offload,
             dp_shared_memory=dp_shared_memory,
             disk_offload_file=disk_offload_file,
+            disk_offload_reader=disk_offload_reader,
         ),
     )
     monkeypatch.setattr(
@@ -1576,9 +1578,29 @@ def _write_raw_table(checkpoint: Path, table: Path) -> None:
     table.write_bytes(torch.cat(rows).numpy().tobytes())
 
 
+def _has_io_uring_reader() -> bool:
+    try:
+        import sglang_ssd_stream._io  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "preadv",
+        pytest.param(
+            "io_uring",
+            marks=pytest.mark.skipif(
+                not _has_io_uring_reader(), reason="sglang-ssd-stream not installed"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("fmt", ["bf16", "fp8"])
 def test_disk_offload_file_serves_rows_from_a_raw_table(
-    monkeypatch, tmp_path, fmt
+    monkeypatch, tmp_path, fmt, reader
 ) -> None:
     """`disk_offload_file` stages the same rows as the checkpoint, read from
     the table file: the checkpoint can go away after loading."""
@@ -1590,9 +1612,15 @@ def test_disk_offload_file_serves_rows_from_a_raw_table(
         monkeypatch, path, fmt, disk_offload=True
     ).ngram_embedding
     from_table = _make_ple_from_checkpoint(
-        monkeypatch, path, fmt, disk_offload=True, disk_offload_file=str(table)
+        monkeypatch,
+        path,
+        fmt,
+        disk_offload=True,
+        disk_offload_file=str(table),
+        disk_offload_reader=reader,
     ).ngram_embedding
     assert from_table.weight.numel() == 0
+    assert bool(from_table._readers) == (reader == "io_uring")
     assert list(from_table._fds) == [str(table)]
     os.truncate(path, 0)
     ids = torch.tensor([[0, 23], [5, 6], [12, 17], [23, 11]])
@@ -3235,3 +3263,29 @@ def test_amd_ngram_embedding_matches_reference_under_compile(
     )
     expected = loaded_weight[ngram_ids.cpu()].flatten(-2).to(device)
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+def test_disk_offload_reader_io_uring_requires_the_package(monkeypatch, tmp_path):
+    import builtins
+
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = tmp_path / "layer-0.bin"
+    _write_raw_table(path, table)
+    real_import = builtins.__import__
+
+    def no_reader(name, *args, **kwargs):
+        if name.startswith("sglang_ssd_stream"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_reader)
+    with pytest.raises(ValueError, match="needs the sglang-ssd-stream"):
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=True,
+            disk_offload_file=str(table), disk_offload_reader="io_uring",
+        )
+    auto = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_offload_file=str(table)
+    ).ngram_embedding
+    assert not auto._readers  # auto falls back to preadv

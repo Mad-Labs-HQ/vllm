@@ -89,6 +89,10 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._table_file = (
             engram_config.disk_offload_file if engram_config is not None else None
         )
+        self._reader_mode = (
+            engram_config.disk_offload_reader if engram_config is not None else "auto"
+        )
+        self._readers: dict[str, object] = {}
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
         self._bound = False
@@ -185,17 +189,37 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             )
         if path not in self._fds:
             self._fds[path] = os.open(path, os.O_RDONLY)
+        reader = self._make_reader(path, row_bytes)
+        if reader is not None:
+            self._readers[name] = reader
         fds = torch.full((len(shards),), self._fds[path], dtype=torch.long)
         bases = torch.arange(len(shards), dtype=torch.long) * (
             self._shard_size * row_bytes
         )
         logger.info(
-            "PLE disk offload: %s rows of %s bytes from %s (not the checkpoint)",
+            "PLE disk offload: %s rows of %s bytes from %s (not the checkpoint), "
+            "read with %s",
             self.org_vocab_size,
             row_bytes,
             path,
+            "io_uring (sglang-ssd-stream)" if reader is not None else "preadv",
         )
         return fds, bases
+
+    def _make_reader(self, path: str, row_bytes: int) -> object | None:
+        """An io_uring PageReader over the raw table, or None for preadv."""
+        if self._reader_mode == "preadv":
+            return None
+        try:
+            from sglang_ssd_stream._io import PageReader
+        except ImportError:
+            if self._reader_mode == "io_uring":
+                raise ValueError(
+                    "disk_offload_reader='io_uring' needs the sglang-ssd-stream "
+                    "package (sglang tools/ple_nvme/ssd_stream)"
+                ) from None
+            return None
+        return PageReader(path, row_bytes, 0, 0, self.org_vocab_size)
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
@@ -210,7 +234,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         local = ids - shard * self._shard_size
         for name, (_, host) in self._planes.items():
             rows = self._distinct_rows[name][: ids.numel()]
-            self._read_rows(name, shard, local, rows)
+            reader = self._readers.get(name)
+            if reader is not None:
+                # Sorted distinct ids; rows land in their order, like _read_rows.
+                reader.gather(ids.numpy(), rows.numpy())
+            else:
+                self._read_rows(name, shard, local, rows)
             out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
             torch.index_select(rows, 0, inverse, out=out)
 

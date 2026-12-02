@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
     VLLM_DISABLE_PYNCCL: bool = False
+    VLLM_FLASHINFER_MOE_FUSED_FINALIZE: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
@@ -1796,6 +1797,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_STRICT_QUANT_SCHEME", "0"))
     ),
     # Allow use of FlashInfer MxInt4 MoE kernels for fused moe ops.
+    # FlashInfer CUTLASS MoE: fuse the top-k finalize into the GEMM2 epilogue.
+    # The fused epilogue reduces expert outputs with non-associative atomics,
+    # so logits differ run to run (0.1-0.5 nats on Qwen4Exp prompt scoring).
+    # Off (the default here, as SGLang's SGLANG_FLASHINFER_MOE_FUSED_FINALIZE)
+    # runs the deterministic unfused finalize.
+    "VLLM_FLASHINFER_MOE_FUSED_FINALIZE": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_FUSED_FINALIZE", "False").lower()
+        in ("true", "1")
+    ),
     "VLLM_USE_FLASHINFER_MOE_INT4": lambda: bool(
         int(os.getenv("VLLM_USE_FLASHINFER_MOE_INT4", "0"))
     ),

@@ -172,3 +172,9 @@ SecondaryTierFactory.register_tier(
     "vllm.v1.kv_offload.tiering.kvcr.manager",
     "KVCRSecondaryTierManager",
 )
+
+SecondaryTierFactory.register_tier(
+    "nixl_file",
+    "vllm.v1.kv_offload.tiering.nixl_file.manager",
+    "NixlFileTierManager",
+)

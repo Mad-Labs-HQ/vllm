@@ -49,6 +49,7 @@ def test_pre_registered_tiers_can_be_imported():
         "example": CacheHitSource.HOST,
         "fs": CacheHitSource.DISK,
         "obj": CacheHitSource.DISK,
+        "nixl_file": CacheHitSource.DISK,
         "p2p": CacheHitSource.P2P,
     }
     for tier_type in SecondaryTierFactory._registry:

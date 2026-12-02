@@ -1,4 +1,4 @@
-# Mad Labs vLLM trunk: upstream main 56d157506 + 12 patches
+# Mad Labs vLLM trunk: upstream main 56d157506 + 15 patches
 
 Branch `madlabs/main` is upstream vllm-project/vllm **main at `56d1575063`**
 (2026-12-01, `0.34.1rc1.dev464+g56d157506`) plus one commit per patch, in
@@ -37,6 +37,9 @@ This line replaces three earlier sources:
 | 19-moe-deterministic-finalize | envs.py, fused_moe/experts/flashinfer_cutlass_moe.py | FlashInfer CUTLASS MoE fuses the top-k finalize into GEMM2 with float atomics, so identical requests score differently every run (0.47 nats at 68 tokens on Qwen4Exp); `VLLM_FLASHINFER_MOE_FUSED_FINALIZE` defaults off, as SGLang | upstream passes no flag (fused) | any deterministic scoring: System One, NLL evals |
 | 20-kv-offload-model-identity | v1/kv_offload/{config,file_mapper}.py, offloading/config.py | persisted KV namespaces ignored hf_overrides, quantization and the checkpoint's files, so a rope override (YaRN) or in-place weight swap restored KV computed under the old model | unchanged | every fs/nixl_file tier deploy |
 | 21-systemone-qwen4exp | entrypoints/openai/decisions/strategies.py | `/v1/systemone` and `/v1/decisions` answer 501 for Qwen4Exp (Flash-Next, ThinkingCap); NextTokenStrategy with thinking off | no Qwen4Exp strategy upstream | ThinkingCap System One traffic on vLLM |
+| 22-systemone-read-setup | entrypoints/generate/structured_decisions/{reads,protocol,serving,api_router}.py, openai/decisions/{strategies,serving,question_types}.py, common/cli_args.py | vLLM's /v1/systemone has no x_read_setup (choice rotations / Williams orders, name and case variants, noul orders) and silently ignores unknown fields such as x_calibration; port of our sglang read setup + --decision-reads-config, unknown fields refused | not upstream (madlabs System One) | System One clients moving from sglang; calibration stays client-side |
+| 23-engram-io-uring-reader | config/engram.py, models/qwen4_exp/nvidia/ngram_embedding.py | disk_offload reads each PLE row with one Python os.preadv (65K rows: 3.9 s cold / 84 ms cached); sglang-ssd-stream's io_uring PageReader (280 / 65 ms) | not upstream | ThinkingCap with the PLE table on NVMe |
+| 24-ple-host-ngram-ids | models/qwen4_exp/nvidia/{model_state,ngram_embedding,host_staged_embedding}.py, envs.py | host-staged PLE synced the whole stream every step before reading rows, idling the GPU for the read (~22% of prefill on real text); prompt tokens are hashed and read on the host before the sync | not upstream | ThinkingCap prefill throughput (+20-33%) |
 
 Commit bodies give the full defect, fix and port notes for each patch.
 Numbering keeps the ids patches had before; 16 was `15-systemone-inkling2`

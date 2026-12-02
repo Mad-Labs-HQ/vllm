@@ -1,0 +1,1005 @@
+diff --git a/vllm/entrypoints/common/cli_args.py b/vllm/entrypoints/common/cli_args.py
+index 8c221e579f83ea16075bcad34fb1187469d294da..e66c773a7aedc7fb939068cca8ba2ef706ec3cc5 100644
+--- a/vllm/entrypoints/common/cli_args.py
++++ b/vllm/entrypoints/common/cli_args.py
+@@ -115,6 +115,14 @@ class BaseFrontendArgs:
+     Completions, Responses, Anthropic Messages and `/tokenize` APIs; efforts
+     not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
+     for a template that only knows low, high and max."""
++    decision_reads_config: str | None = None
++    """Path of a JSON reads config for `/v1/systemone` (SGLang's
++    `--decision-reads-config`): `default_reads`, how questions are read when a
++    request sends no `x_read_setup` (`choice_orders`, `choice_max_orders`,
++    `choice_name_variants`, `noul_orders`, `noul_case_variants`), and
++    `max_choice_orders`, the most orders a choice question may be read in.
++    Without it, questions get a single read and requests may ask for up to 8
++    orders."""
+     response_role: str = "assistant"
+     """The role name to return if `request.add_generation_prompt=true`."""
+     return_tokens_as_token_ids: bool = False
+diff --git a/vllm/entrypoints/generate/structured_decisions/api_router.py b/vllm/entrypoints/generate/structured_decisions/api_router.py
+index 5dc8423beea38477727c3f2116fabce505947ce8..cfca4b69005cc860318c047f9fa4f388d93fdf52 100644
+--- a/vllm/entrypoints/generate/structured_decisions/api_router.py
++++ b/vllm/entrypoints/generate/structured_decisions/api_router.py
+@@ -21,6 +21,7 @@ from vllm.renderers.chat_utils import load_chat_template
+ from vllm.tasks import SupportedTask
+ 
+ from .protocol import StructuredDecisionRequest
++from .reads import load_config
+ from .serving import ServingStructuredDecisions
+ 
+ router = APIRouter()
+@@ -68,6 +69,12 @@ def init_structured_decisions_state(
+     supported_tasks: tuple[SupportedTask, ...],
+     default_chat_template_kwargs: dict[str, Any],
+ ):
++    # Read first, as SGLang does, so a bad config stops the server at startup.
++    path = getattr(args, "decision_reads_config", None)
++    try:
++        reads_config = load_config(path)
++    except (OSError, ValueError) as e:  # msgspec's errors are ValueErrors
++        raise ValueError(f"--decision-reads-config {path}: {e}") from e
+     strategy = init_decisions_state(
+         engine_client,
+         state,
+@@ -79,7 +86,10 @@ def init_structured_decisions_state(
+     )
+     state.serving_structured_decisions = (
+         ServingStructuredDecisions(
+-            state.openai_serving_models, strategy, request_logger=request_logger
++            state.openai_serving_models,
++            strategy,
++            request_logger=request_logger,
++            reads_config=reads_config,
+         )
+         if strategy is not None
+         else None
+diff --git a/vllm/entrypoints/generate/structured_decisions/protocol.py b/vllm/entrypoints/generate/structured_decisions/protocol.py
+index 98e798d99e6628fed6ea3023202d0df615a295b8..8b9c6da4ec4a4a52af40975c9a28a9b5918fdbdf 100644
+--- a/vllm/entrypoints/generate/structured_decisions/protocol.py
++++ b/vllm/entrypoints/generate/structured_decisions/protocol.py
+@@ -5,12 +5,35 @@
+ import time
+ from typing import Any, Literal
+ 
+-from pydantic import ConfigDict, Field, StrictBool, model_validator
++from pydantic import (
++    BaseModel,
++    ConfigDict,
++    Field,
++    PositiveInt,
++    StrictBool,
++    model_validator,
++)
+ 
+ from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
+ from vllm.utils import random_uuid
+ 
++# x_read_setup is SGLang's System One extension, with SGLang's field names,
++# types and meanings (sglang entrypoints/systemone).
++
++
++class SystemOneReadSetup(BaseModel):
++    """How to read each question, as the server's reads config names the fields."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    choice_orders: Literal["rotations", "williams"]
++    # A number of orders, or "all" for one per option.
++    choice_max_orders: PositiveInt | Literal["all"]
++    choice_name_variants: bool
++    noul_orders: int = Field(ge=1, le=2)
++    noul_case_variants: bool
++
+ 
+ class QuestionSpec(OpenAIBaseModel):
+     type: str
+@@ -43,6 +66,14 @@ class StructuredDecisionRequest(OpenAIBaseModel):
+         default=False,
+         description="Answer the questions jointly; diffusion models only.",
+     )
++    x_read_setup: SystemOneReadSetup | None = Field(
++        default=None,
++        description=(
++            "How to read every question: choice option orders, label variants "
++            "and noul orders. Without it, the server's default reads "
++            "(--decision-reads-config), else a single read."
++        ),
++    )
+     cache_salt: str | None = Field(
+         default=None,
+         description=(
+diff --git a/vllm/entrypoints/generate/structured_decisions/reads.py b/vllm/entrypoints/generate/structured_decisions/reads.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc624e36102c1620a5ddf1e35c4677e80cba8528
+--- /dev/null
++++ b/vllm/entrypoints/generate/structured_decisions/reads.py
+@@ -0,0 +1,450 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""/v1/systemone read setups for models that score label tokens
++(NextTokenStrategy), ported from SGLang's System One reads
++(``entrypoints/systemone/calibration.py`` and ``serving.py``).
++
++A question is answered from one or more reads: prompts that show its options in
++some order and score some label tokens per option. A read setup (a request's
++``x_read_setup``, else the server's ``--decision-reads-config`` default) chooses
++them: orders of choice options (cyclic rotations or the rows of a Williams
++square), yes and no in both orders, and case or option-name variants of the
++labels. The raw setup is the single read /v1/systemone has always made. Reads
++are combined by geometric mean.
++
++The read planning and combining functions are kept identical to SGLang's, so
++both servers compute the same numbers from the same label logprobs.
++"""
++
++import math
++from collections.abc import Sequence
++from dataclasses import dataclass, replace
++from functools import lru_cache
++from typing import TYPE_CHECKING, Annotated, Any, Literal
++
++import msgspec
++
++from vllm.entrypoints.generate.label_reads import LabelRead
++from vllm.entrypoints.openai.decisions.question_types import (
++    Question,
++    StructuredDecisionError,
++    label_softmax,
++)
++
++from .protocol import QuestionDiagnostics
++
++if TYPE_CHECKING:
++    from vllm.entrypoints.openai.decisions.strategies import NextTokenStrategy
++
++# Probability floor of an option within one read, so one read that gives an
++# option no mass cannot veto it in the geometric mean. Arbitrary, well below
++# any probability an answer reports.
++LOG_FLOOR = math.log(1e-12)
++
++# Orders a choice question may be read in when no reads config sets a cap; the
++# most the SGLang benchmarks measured on large option lists.
++BUILTIN_MAX_CHOICE_ORDERS = 8
++
++ChoiceOrders = Literal["rotations", "williams"]
++# A number of orders, or "all": one per option, the whole rotation cycle or
++# Williams square.
++MaxOrders = Annotated[int, msgspec.Meta(ge=1)] | Literal["all"]
++
++
++class ReadSetup(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
++    # How choice options are reordered across reads, the request order first.
++    choice_orders: ChoiceOrders
++    # How many orders a choice question is read in, at most its option count.
++    choice_max_orders: MaxOrders
++    # Also score each choice option by the first token of its name.
++    choice_name_variants: bool
++    # 1 reads yes then no, 2 also reads no then yes.
++    noul_orders: Annotated[int, msgspec.Meta(ge=1, le=2)]
++    # Also score Yes, YES, No, and NO where they are single tokens.
++    noul_case_variants: bool
++
++
++# The single read of a request without x_read_setup on a server without config.
++RAW_READS = ReadSetup(
++    choice_orders="rotations",
++    choice_max_orders=1,
++    choice_name_variants=False,
++    noul_orders=1,
++    noul_case_variants=False,
++)
++
++
++class ReadsConfig(msgspec.Struct, forbid_unknown_fields=True, frozen=True):
++    # Reads of requests that do not send x_read_setup, such as SDK clients.
++    default_reads: ReadSetup
++    # The most orders any choice question may be read in.
++    max_choice_orders: Annotated[int, msgspec.Meta(ge=1)]
++
++
++# The reads of a server launched without --decision-reads-config.
++BUILTIN_READS_CONFIG = ReadsConfig(
++    default_reads=RAW_READS, max_choice_orders=BUILTIN_MAX_CHOICE_ORDERS
++)
++
++
++def decode_config(data: bytes) -> ReadsConfig:
++    """Parse a reads config, checking what the types cannot."""
++    config = msgspec.json.decode(data, type=ReadsConfig)
++    # A number within the cap, so clients that cannot choose reads are never refused.
++    default_max = config.default_reads.choice_max_orders
++    if default_max == "all" or default_max > config.max_choice_orders:
++        raise ValueError(
++            "default_reads.choice_max_orders must be a number no larger than "
++            "max_choice_orders"
++        )
++    return config
++
++
++def load_config(path: str | None) -> ReadsConfig:
++    """The reads config at path, or the built-in one when no path is set."""
++    if path is None:
++        return BUILTIN_READS_CONFIG
++    with open(path, "rb") as f:
++        return decode_config(f.read())
++
++
++def choice_order_count(setup: ReadSetup, options: int) -> int:
++    """How many orders a choice question with this many options is read in."""
++    if setup.choice_max_orders == "all":
++        return options
++    return min(options, setup.choice_max_orders)
++
++
++class Read(msgspec.Struct, frozen=True):
++    """One prompt of a question: its options in display order and its labels."""
++
++    # Option index shown at each display position.
++    order: tuple[int, ...]
++    # Label text shown at each display position.
++    labels: tuple[str, ...]
++
++
++def identity_read(labels: Sequence[str]) -> Read:
++    """The raw read: options in request order, labeled in order."""
++    return Read(order=tuple(range(len(labels))), labels=tuple(labels))
++
++
++def plan_reads(kind: str, labels: Sequence[str], setup: ReadSetup) -> list[Read]:
++    """Reads of a question whose options carry these labels, identity first."""
++    n = len(labels)
++    if kind == "choice":
++        # Options move between reads; the labels stay with their positions.
++        return [
++            Read(order=order, labels=tuple(labels))
++            for order in choice_orders(
++                setup.choice_orders, n, choice_order_count(setup, n)
++            )
++        ]
++    if kind == "yes_no" and setup.noul_orders == 2:
++        # Yes and no keep their labels, only the order they are shown in changes.
++        return [
++            identity_read(labels),
++            Read(order=(1, 0), labels=(labels[1], labels[0])),
++        ]
++    # Levels are ordinal, so they are always shown in order.
++    return [identity_read(labels)]
++
++
++@lru_cache(maxsize=1024)
++def choice_orders(scheme: str, n: int, count: int) -> tuple[tuple[int, ...], ...]:
++    """count orders of n options, the request order first: every row of the
++    scheme when count is n, else the most discordant subset, grown greedily so
++    smaller counts are prefixes of larger ones.
++
++    Both schemes are cyclic families, row s being row 0 shifted by s, so the
++    Kendall distance between two rows depends only on their shift difference.
++    """
++    first = williams_row(n) if scheme == "williams" else list(range(n))
++    rows = [[(v + shift) % n for v in first] for shift in range(n)]
++    # Relabel so the first row reads in request order; distances are unchanged.
++    relabel = {v: i for i, v in enumerate(first)}
++    orders = [tuple(relabel[v] for v in row) for row in rows]
++    if count >= n:
++        return tuple(orders)
++    by_shift = [kendall_distance(rows[0], rows[d]) for d in range(n)]
++    chosen = [0]
++    while len(chosen) < count:
++        # The row farthest from its nearest chosen row, then from all of them.
++        best = max(
++            (s for s in range(n) if s not in chosen),
++            key=lambda s: (
++                min(by_shift[(s - c) % n] for c in chosen),
++                sum(by_shift[(s - c) % n] for c in chosen),
++                -s,
++            ),
++        )
++        chosen.append(best)
++    return tuple(orders[s] for s in chosen)
++
++
++def williams_row(n: int) -> list[int]:
++    """First row of a Williams square, 0, 1, n-1, 2, n-2, ... Its cyclic shifts
++    put every option in every position once and, for even n, every ordered pair
++    of options next to each other once."""
++    row, low, high = [0], 1, n - 1
++    while len(row) < n:
++        row.append(low)
++        low += 1
++        if len(row) < n:
++            row.append(high)
++            high -= 1
++    return row
++
++
++def kendall_distance(a: Sequence[int], b: Sequence[int]) -> int:
++    """Pairs of items that two orders of the same items put the other way round,
++    counted as the inversions of a's items at their positions in b, by merge sort."""
++    position = {v: i for i, v in enumerate(b)}
++    items = [position[v] for v in a]
++    count, width = 0, 1
++    while width < len(items):
++        merged = []
++        for start in range(0, len(items), 2 * width):
++            left = items[start : start + width]
++            right = items[start + width : start + 2 * width]
++            i = j = 0
++            while i < len(left) and j < len(right):
++                if left[i] <= right[j]:
++                    merged.append(left[i])
++                    i += 1
++                else:
++                    merged.append(right[j])
++                    count += len(left) - i
++                    j += 1
++            merged.extend(left[i:])
++            merged.extend(right[j:])
++        items = merged
++        width *= 2
++    return count
++
++
++def label_variants(kind: str, label: str, name: str, setup: ReadSetup) -> list[str]:
++    """Texts other than the label whose first token also counts for an option."""
++    if kind == "yes_no" and setup.noul_case_variants:
++        return _distinct([label.capitalize(), label.upper()], exclude=label)
++    if kind == "choice" and setup.choice_name_variants:
++        return _distinct([name, name[:1].upper() + name[1:]], exclude=label)
++    return []
++
++
++def _distinct(texts: list[str], exclude: str) -> list[str]:
++    return [text for text in dict.fromkeys(texts) if text and text != exclude]
++
++
++def logsumexp(values: Sequence[float]) -> float:
++    top = max(values)
++    if top == -math.inf:
++        return -math.inf
++    return top + math.log(math.fsum(math.exp(v - top) for v in values))
++
++
++def log_normalize(values: Sequence[float]) -> list[float]:
++    total = logsumexp(values)
++    return [v - total for v in values]
++
++
++def read_log_probabilities(
++    option_token_logprobs: Sequence[Sequence[float]],
++) -> list[float]:
++    """Log probability of each option within one read, from its tokens' logprobs."""
++    return log_normalize([logsumexp(lps) for lps in option_token_logprobs])
++
++
++def combine_reads(reads: Sequence[Sequence[float]]) -> list[float]:
++    """Geometric mean over reads of per-option log probabilities, renormalized."""
++    n = len(reads[0])
++    mean = [
++        math.fsum(max(read[i], LOG_FLOOR) for read in reads) / len(reads)
++        for i in range(n)
++    ]
++    return log_normalize(mean)
++
++
++# The read path of /v1/systemone (SGLang serving.py: _validate_reads,
++# _encode_read, _variant_tokens and _answer_question).
++
++#: SGLang's names for the question types in read plans.
++KINDS = {"noul": "yes_no", "choice": "choice", "score": "score"}
++
++
++@dataclass(frozen=True, slots=True)
++class EncodedRead:
++    """A read as scored: the question as it shows, and which tokens count for
++    each option."""
++
++    read: Read
++    #: The question with its options in display order and the read's labels.
++    shown: Question
++    #: The labels' tokens in display order, then any variant tokens.
++    token_ids: list[int]
++    #: Per option index, positions in token_ids of its tokens and their texts.
++    groups: list[list[int]]
++    texts: list[list[str]]
++
++
++@dataclass(slots=True)
++class QuestionPlan:
++    """A question and its reads."""
++
++    question: Question
++    kind: str
++    #: Option names: option names, yes and no, or level indices.
++    names: list[str]
++    reads: list[EncodedRead]
++
++
++def question_kind(question: Question) -> str:
++    return KINDS[question.type.name]
++
++
++def option_names(question: Question) -> list[str]:
++    if question.type.name == "score":
++        return [str(level) for level in range(len(question.options))]
++    return [option.name for option in question.options]
++
++
++def validate_reads(
++    questions: list[Question], setup: ReadSetup, max_choice_orders: int
++) -> None:
++    """Refuse questions read in more orders than the server allows, with
++    SGLang's message."""
++    for question in questions:
++        if question_kind(question) != "choice":
++            continue
++        options = len(question.options)
++        count = choice_order_count(setup, options)
++        if count > max_choice_orders:
++            raise StructuredDecisionError(
++                f"question {question.id!r}: x_read_setup reads its "
++                f"{options} options in {count} orders, but this "
++                f"server allows at most {max_choice_orders}; send a "
++                f"choice_max_orders of at most {max_choice_orders}"
++            )
++
++
++def plan_question(
++    strategy: "NextTokenStrategy", question: Question, setup: ReadSetup
++) -> QuestionPlan:
++    kind = question_kind(question)
++    plan = QuestionPlan(
++        question=question, kind=kind, names=option_names(question), reads=[]
++    )
++    for read in plan_reads(kind, question.labels, setup):
++        plan.reads.append(encode_read(strategy, plan, read, setup))
++    return plan
++
++
++def encode_read(
++    strategy: "NextTokenStrategy", plan: QuestionPlan, read: Read, setup: ReadSetup
++) -> EncodedRead:
++    """A read's question as shown, its label tokens followed by any variant
++    tokens, and which of them count for each option."""
++    question = plan.question
++    shown = replace(
++        question,
++        options=tuple(question.options[i] for i in read.order),
++        labels=read.labels,
++    )
++    try:
++        label_ids = [strategy.label_ids[label] for label in read.labels]
++    except KeyError as e:
++        raise StructuredDecisionError(
++            f"question {question.id!r}: the answer label {e.args[0]!r} is not "
++            "one token after this model's chat prompt"
++        ) from None
++    groups: list[list[int]] = [[] for _ in read.order]
++    texts: list[list[str]] = [[] for _ in read.order]
++    for position, option in enumerate(read.order):
++        groups[option].append(position)
++        texts[option].append(read.labels[position])
++    token_ids = list(label_ids)
++    for option, variant, token_id in variant_tokens(
++        strategy, plan, read, setup, label_ids
++    ):
++        groups[option].append(len(token_ids))
++        texts[option].append(variant)
++        token_ids.append(token_id)
++    return EncodedRead(
++        read=read, shown=shown, token_ids=token_ids, groups=groups, texts=texts
++    )
++
++
++def variant_tokens(
++    strategy: "NextTokenStrategy",
++    plan: QuestionPlan,
++    read: Read,
++    setup: ReadSetup,
++    label_ids: list[int],
++) -> list[tuple[int, str, int]]:
++    """(option, text, token) of each variant whose token no other option or
++    label has."""
++    variants = [
++        (option, variant)
++        for position, option in enumerate(read.order)
++        for variant in label_variants(
++            plan.kind, read.labels[position], plan.names[option], setup
++        )
++    ]
++    if not variants:
++        return []
++    # Case variants must be whole labels, name variants only need to start one.
++    whole = plan.kind == "yes_no"
++    claims: dict[int, dict[int, str]] = {}
++    for option, variant in variants:
++        token_id = strategy.variant_token_id(variant, whole=whole)
++        if token_id is not None and token_id not in label_ids:
++            claims.setdefault(token_id, {}).setdefault(option, variant)
++    return [
++        (option, variant, token_id)
++        for token_id, owners in claims.items()
++        if len(owners) == 1
++        for option, variant in owners.items()
++    ]
++
++
++@dataclass(slots=True)
++class PlannedAnswer:
++    answer: dict[str, Any]
++    diagnostics: QuestionDiagnostics
++
++
++def answer_question(plan: QuestionPlan, reads: list[LabelRead]) -> PlannedAnswer:
++    """The answer of one question from the label logprobs of its reads, in the
++    question type's answer fields."""
++    question = plan.question
++    token_logprobs = [read.logprobs for read in reads]
++    single = len(plan.reads) == 1 and all(len(g) == 1 for g in plan.reads[0].groups)
++    if single:
++        # A single read of the labels alone answers exactly as /v1/systemone
++        # always has: the softmax of the label logprobs, in option order.
++        probabilities = label_softmax(token_logprobs[0])
++    else:
++        log_q = combine_reads(
++            [
++                read_log_probabilities(
++                    [[logprobs[k] for k in group] for group in read.groups]
++                )
++                for read, logprobs in zip(plan.reads, token_logprobs)
++            ]
++        )
++        probabilities = [math.exp(v) for v in log_q]
++    # As SGLang's x_label_mass: the full-vocabulary probability of every token
++    # scored in the first read, which shows the options in request order.
++    label_mass = math.fsum(math.exp(logprob) for logprob in token_logprobs[0])
++    if not all(math.isfinite(value) for value in [*probabilities, label_mass]):
++        # A server fault, reported as 500 rather than as a client error.
++        raise RuntimeError(f"question {question.id!r} scored non-finite values")
++    output_ids = reads[0].result.outputs[0].token_ids
++    diagnostics = QuestionDiagnostics(
++        label_mass=label_mass,
++        argmax_is_label=bool(output_ids) and output_ids[0] in plan.reads[0].token_ids,
++    )
++    return PlannedAnswer(
++        answer=question.type.answer(question, probabilities, label_mass),
++        diagnostics=diagnostics,
++    )
+diff --git a/vllm/entrypoints/generate/structured_decisions/serving.py b/vllm/entrypoints/generate/structured_decisions/serving.py
+index 1ffbe4414df65e163c6f16a3d1877656cba5e6b0..6d30a483b64e420013e157c3f54045aba7e75f9b 100644
+--- a/vllm/entrypoints/generate/structured_decisions/serving.py
++++ b/vllm/entrypoints/generate/structured_decisions/serving.py
+@@ -11,9 +11,16 @@ from vllm.entrypoints.openai.decisions.question_types import (
+     build_question,
+ )
+ from vllm.entrypoints.openai.decisions.serving import BaseServingDecisions
+-from vllm.entrypoints.openai.decisions.strategies import DecisionLimits
++from vllm.entrypoints.openai.decisions.strategies import (
++    DecisionLimits,
++    ReadStrategy,
++)
++from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
++from vllm.entrypoints.serve.utils.request_logger import RequestLogger
++from vllm.lora.request import LoRARequest
+ 
++from . import reads as label_reads
+ from .protocol import (
+     DecisionUsage,
+     JointCanvas,
+@@ -22,6 +29,7 @@ from .protocol import (
+     StructuredDecisionRequest,
+     StructuredDecisionResponse,
+ )
++from .reads import BUILTIN_READS_CONFIG, ReadsConfig, ReadSetup
+ 
+ 
+ def parse_questions(
+@@ -54,6 +62,46 @@ def parse_questions(
+ 
+ 
+ class ServingStructuredDecisions(BaseServingDecisions):
++    def __init__(
++        self,
++        models: OpenAIServingModels,
++        strategy: ReadStrategy,
++        *,
++        request_logger: RequestLogger | None = None,
++        reads_config: ReadsConfig = BUILTIN_READS_CONFIG,
++    ) -> None:
++        super().__init__(models, strategy, request_logger=request_logger)
++        #: The reads of requests without x_read_setup, and the most orders a
++        #: choice question may be read in (--decision-reads-config).
++        self.reads_config = reads_config
++
++    def _read_setup(self, request: StructuredDecisionRequest) -> ReadSetup | None:
++        """How every question is read, or None for a model whose reads score
++        no answer label tokens, which takes no x_read_setup."""
++        if not self.strategy.label_reads:
++            if request.x_read_setup is not None:
++                raise StructuredDecisionError(
++                    "x_read_setup needs a model scored with answer label "
++                    "tokens, and /v1/systemone reads this model with its own "
++                    "trained answer codes or head"
++                )
++            return None
++        if request.x_read_setup is None:
++            return self.reads_config.default_reads
++        return ReadSetup(**request.x_read_setup.model_dump())
++
++    def _plan(
++        self, questions: list[Question], setup: ReadSetup
++    ) -> list[label_reads.QuestionPlan]:
++        """Each question's reads, after refusing reads beyond the server's cap."""
++        label_reads.validate_reads(
++            questions, setup, self.reads_config.max_choice_orders
++        )
++        return [
++            label_reads.plan_question(self.strategy, q, setup)  # type: ignore[arg-type]
++            for q in questions
++        ]
++
+     def _media(self, request: StructuredDecisionRequest) -> dict[str, list[str]]:
+         urls = {
+             "image": request.images,
+@@ -92,12 +140,31 @@ class ServingStructuredDecisions(BaseServingDecisions):
+             questions = parse_questions(request, self.limits)
+             media = self._media(request)
+             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
+-            joint = self._admit(questions, request.joint)
++            setup = self._read_setup(request)
++            plans = None
++            if setup is None:
++                joint = self._admit(questions, request.joint)
++            else:
++                plans = self._plan(questions, setup)
++                joint = self._admit(
++                    questions,
++                    request.joint,
++                    num_requests=sum(len(plan.reads) for plan in plans),
++                )
+             trace_headers = (
+                 None
+                 if raw_request is None
+                 else await self._get_trace_headers(raw_request.headers)
+             )
++            if plans is not None:
++                return await self._answer_plans(
++                    request,
++                    plans,
++                    request_id=request_id,
++                    lora_request=lora_request,
++                    trace_headers=trace_headers,
++                    media=media,
++                )
+             read_fn = self.strategy.read_joint if joint else self.strategy.read
+             reads = await read_fn(
+                 questions,
+@@ -142,3 +209,49 @@ class ServingStructuredDecisions(BaseServingDecisions):
+             diagnostics=diagnostics,
+             joint=JointDiagnostics(canvases=canvases) if joint else None,
+         )
++
++    async def _answer_plans(
++        self,
++        request: StructuredDecisionRequest,
++        plans: list[label_reads.QuestionPlan],
++        *,
++        request_id: str,
++        lora_request: LoRARequest | None,
++        trace_headers: Any,
++        media: dict[str, list[str]],
++    ) -> StructuredDecisionResponse:
++        """Every read of every question in one batch of engine requests, then
++        each question answered from its reads."""
++        shown = [read for plan in plans for read in plan.reads]
++        results = await self.strategy.read_tokens(  # type: ignore[attr-defined]
++            [read.shown for read in shown],
++            [read.token_ids for read in shown],
++            request.instructions,
++            self.strategy.render_state(request.state),
++            request_id=request_id,
++            chat_template_kwargs=request.chat_template_kwargs,
++            lora_request=lora_request,
++            priority=request.priority,
++            cache_salt=request.cache_salt,
++            trace_headers=trace_headers,
++            media=media,
++        )
++        answers: dict[str, dict[str, Any]] = {}
++        diagnostics: dict[str, QuestionDiagnostics] = {}
++        start = 0
++        for plan in plans:
++            end = start + len(plan.reads)
++            planned = label_reads.answer_question(plan, results[start:end])
++            answers[plan.question.id] = planned.answer
++            diagnostics[plan.question.id] = planned.diagnostics
++            start = end
++        return StructuredDecisionResponse(
++            id=request_id,
++            model=self.models.model_name(lora_request),
++            answers=answers,
++            usage=DecisionUsage(
++                input_tokens=sum(len(r.result.prompt_token_ids or ()) for r in results),
++                output_tokens=sum(len(r.result.outputs[0].token_ids) for r in results),
++            ),
++            diagnostics=diagnostics,
++        )
+diff --git a/vllm/entrypoints/openai/decisions/question_types.py b/vllm/entrypoints/openai/decisions/question_types.py
+index a0790faf9171686bc0f27cc31c1222c6db9d5921..67e0fd09022d5c60d50bc4b8fcc0e46a6cc73d81 100644
+--- a/vllm/entrypoints/openai/decisions/question_types.py
++++ b/vllm/entrypoints/openai/decisions/question_types.py
+@@ -65,13 +65,17 @@ class QuestionType(ABC):
+     def reply_line(self, label: str, option: Option) -> str:
+         return f"{label}: {option.text}"
+ 
++    def reply(self, question: Question) -> str:
++        """The reply instruction, the last line of the question."""
++        return self.reply_instruction
++
+     def body(self, question: Question) -> str:
+         """The options and the reply instruction, after the question's heading."""
+         lines = [
+             self.reply_line(label, o)
+             for label, o in zip(question.labels, question.options)
+         ]
+-        lines.append(self.reply_instruction)
++        lines.append(self.reply(question))
+         return "\n".join(lines)
+ 
+     def prompt(self, question: Question) -> str:
+@@ -208,6 +212,12 @@ class NoulQuestion(QuestionType):
+         # label in the prompt, models answer "Yes" or "No" instead.
+         return f"{label}: {option.description}" if option.description else label
+ 
++    def reply(self, question: Question) -> str:
++        # The labels in the order shown: "yes or no", or "no or yes" in the
++        # reversed read of a /v1/systemone read setup with noul_orders 2.
++        first, second = question.labels
++        return f"Answer with {first} or {second} only."
++
+     def answer(
+         self, question: Question, probs: list[float], label_mass: float
+     ) -> dict[str, Any]:
+diff --git a/vllm/entrypoints/openai/decisions/serving.py b/vllm/entrypoints/openai/decisions/serving.py
+index fbac881e069bd6551b598ce3c7dfd9658226fb2e..23ed3a3f31d3f2dd52badd1d05b854b8f09a709e 100644
+--- a/vllm/entrypoints/openai/decisions/serving.py
++++ b/vllm/entrypoints/openai/decisions/serving.py
+@@ -37,8 +37,12 @@ class BaseServingDecisions(BaseServing):
+         self.strategy = strategy
+         self.limits = strategy.limits()
+ 
+-    def _admit(self, questions: list[Question], joint: bool) -> bool:
+-        """Admits the reads and returns whether they read jointly."""
++    def _admit(
++        self, questions: list[Question], joint: bool, num_requests: int | None = None
++    ) -> bool:
++        """Admits the reads and returns whether they read jointly.
++        `num_requests` overrides the strategy's count of engine requests, for
++        a /v1/systemone read setup that reads a question several times."""
+         if joint and not self.strategy.joint_reads:
+             raise StructuredDecisionError(
+                 "joint: this model reads each question on its own; "
+@@ -48,6 +52,8 @@ class BaseServingDecisions(BaseServing):
+         joint = joint and len(questions) > 1
+         self.strategy.context.engine_client.check_admission(
+             self.strategy.num_requests(questions, joint=joint)
++            if num_requests is None
++            else num_requests
+         )
+         return joint
+ 
+diff --git a/vllm/entrypoints/openai/decisions/strategies.py b/vllm/entrypoints/openai/decisions/strategies.py
+index 4a28aa6e5ed69bb05732029185882c8c3f64a7fa..f66fa37c963e9dc491de6b0cada26704bbc649c5 100644
+--- a/vllm/entrypoints/openai/decisions/strategies.py
++++ b/vllm/entrypoints/openai/decisions/strategies.py
+@@ -24,7 +24,7 @@ from PIL import Image
+ import vllm.envs as envs
+ from vllm.config import ModelConfig
+ from vllm.engine.protocol import EngineClient
+-from vllm.entrypoints.generate.label_reads import next_token_label_reads
++from vllm.entrypoints.generate.label_reads import LabelRead, next_token_label_reads
+ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
+ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
+ from vllm.logger import init_logger
+@@ -153,6 +153,10 @@ class ReadStrategy(ABC):
+     modalities: frozenset[str] = frozenset()
+     #: Whether read_joint answers several questions from one canvas.
+     joint_reads: bool = False
++    #: Whether a read scores the question type's label tokens as the reply's
++    #: first token, so /v1/systemone's x_read_setup can read a question in
++    #: several orders and with variant tokens (read_tokens, variant_token_id).
++    label_reads: ClassVar[bool] = False
+ 
+     def __init__(self, context: ReadContext):
+         self.context = context
+@@ -276,6 +280,7 @@ class NextTokenStrategy(ReadStrategy):
+ 
+     #: Images are shrunk to at most this many pixels before the processor.
+     max_image_pixels: ClassVar[int | None] = None
++    label_reads: ClassVar[bool] = True
+ 
+     def __init__(self, context: ReadContext):
+         super().__init__(context)
+@@ -469,36 +474,38 @@ class NextTokenStrategy(ReadStrategy):
+             read.cache_write_tokens = result.num_cache_creation_tokens or 0
+         return read
+ 
+-    async def read(
++    async def _render_questions(
+         self,
+         questions: list[Question],
+         instructions: str | None,
+         state: str,
+-        *,
+-        request_id: str,
+         chat_template_kwargs: dict[str, Any] | None,
+-        lora_request: LoRARequest | None,
+-        priority: int,
+-        cache_salt: str | None = None,
+-        trace_headers: Mapping[str, str] | None = None,
+-        media: Mapping[str, Sequence[str]] | None = None,
+-    ) -> list[QuestionRead]:
+-        ctx = self.context
++        cache_salt: str | None,
++        media: Mapping[str, Sequence[str]] | None,
++    ) -> list[tuple[EngineInput, list[int]]]:
++        """Each question's read prompt, with the prompt's ids."""
+         read_request = self._read_request(chat_template_kwargs, cache_salt)
+         image_parts = await self._image_parts((media or {}).get("image", ()))
+-
+         contents = [self._content(state, q) for q in questions]
+-        rendered = await self._prompts(
+-            read_request, contents, instructions, image_parts
+-        )
++        return await self._prompts(read_request, contents, instructions, image_parts)
+ 
+-        slots, engine_inputs, params = [], [], []
+-        for q, (engine_input, prompt_ids) in zip(questions, rendered):
+-            slots.append(self._label_groups(q))
++    async def _run_reads(
++        self,
++        rendered: list[tuple[EngineInput, list[int]]],
++        token_ids: list[list[int]],
++        request_id: str,
++        *,
++        lora_request: LoRARequest | None,
++        priority: int,
++        cache_salt: str | None,
++        trace_headers: Mapping[str, str] | None,
++    ) -> list[LabelRead]:
++        """One engine request per rendered prompt, scoring `token_ids[i]` as
++        the first token of prompt i's reply, all at once."""
++        engine_inputs, params = [], []
++        for ids, (engine_input, prompt_ids) in zip(token_ids, rendered):
+             engine_inputs.append(self._read_input(engine_input, prompt_ids))
+-            params.append(
+-                self._sampling_params([i for ids in slots[-1] for i in ids], prompt_ids)
+-            )
++            params.append(self._sampling_params(ids, prompt_ids))
+ 
+         await self._warm_shared_prefix(
+             [prompt_ids for _, prompt_ids in rendered],
+@@ -508,8 +515,8 @@ class NextTokenStrategy(ReadStrategy):
+             cache_salt=cache_salt,
+             trace_headers=trace_headers,
+         )
+-        label_reads = await next_token_label_reads(
+-            ctx.engine_client,
++        return await next_token_label_reads(
++            self.context.engine_client,
+             engine_inputs,
+             params,
+             request_id,
+@@ -518,17 +525,92 @@ class NextTokenStrategy(ReadStrategy):
+             priority=priority,
+         )
+ 
++    async def read(
++        self,
++        questions: list[Question],
++        instructions: str | None,
++        state: str,
++        *,
++        request_id: str,
++        chat_template_kwargs: dict[str, Any] | None,
++        lora_request: LoRARequest | None,
++        priority: int,
++        cache_salt: str | None = None,
++        trace_headers: Mapping[str, str] | None = None,
++        media: Mapping[str, Sequence[str]] | None = None,
++    ) -> list[QuestionRead]:
++        rendered = await self._render_questions(
++            questions, instructions, state, chat_template_kwargs, cache_salt, media
++        )
++        slots = [self._label_groups(q) for q in questions]
++        label_reads = await self._run_reads(
++            rendered,
++            [[i for ids in groups for i in ids] for groups in slots],
++            request_id,
++            lora_request=lora_request,
++            priority=priority,
++            cache_salt=cache_salt,
++            trace_headers=trace_headers,
++        )
+         return [
+             self._question_read(r.result, groups, r.logprobs)
+             for groups, r in zip(slots, label_reads)
+         ]
+ 
++    async def read_tokens(
++        self,
++        questions: list[Question],
++        token_ids: list[list[int]],
++        instructions: str | None,
++        state: str,
++        *,
++        request_id: str,
++        chat_template_kwargs: dict[str, Any] | None,
++        lora_request: LoRARequest | None,
++        priority: int,
++        cache_salt: str | None = None,
++        trace_headers: Mapping[str, str] | None = None,
++        media: Mapping[str, Sequence[str]] | None = None,
++    ) -> list[LabelRead]:
++        """Like read, but each question is a read as shown (its options in any
++        order, under any of its type's labels), and read i returns the
++        full-vocabulary logprob of each of `token_ids[i]` as the reply's first
++        token, in that order. For /v1/systemone's read setups."""
++        rendered = await self._render_questions(
++            questions, instructions, state, chat_template_kwargs, cache_salt, media
++        )
++        return await self._run_reads(
++            rendered,
++            token_ids,
++            request_id,
++            lora_request=lora_request,
++            priority=priority,
++            cache_salt=cache_salt,
++            trace_headers=trace_headers,
++        )
++
++    def variant_token_id(self, text: str, whole: bool) -> int | None:
++        """The token `text` adds as the reply's first token, after the same
++        generation prompt as every label: with `whole`, only when `text` is
++        exactly that one token, else the first token it starts with. None when
++        it adds no such token. SGLang's label_token_id and first_token_id."""
++        tokenizer = self._tokenizer()
++        tail = self.tail
++        ids = tokenizer.encode(tokenizer.decode(tail) + text, add_special_tokens=False)
++        if ids[: len(tail)] != tail or len(ids) <= len(tail):
++            return None
++        if whole and len(ids) != len(tail) + 1:
++            return None
++        return ids[len(tail)]
++
+ 
+ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
+     """DiffusionGemma. Each read is one read-only request with one denoising step:
+     one question, or with read_joint one canvas of questions."""
+ 
+     modalities = frozenset({"image"})
++    # Labels are read at the canvas's first slot, after the thought.
++    label_reads: ClassVar[bool] = False
+ 
+     THOUGHT = "<|channel>thought\n<channel|>"
+     END_OF_TURN = "<turn|>"
+@@ -777,6 +859,8 @@ class LiquidStrategy(NextTokenStrategy):
+ 
+     # runner.py bounds every picture at 1024 x 1024 pixels before the processor.
+     max_image_pixels = 1024 * 1024
++    # Its trained codes and forms, not the question types' labels, are scored.
++    label_reads: ClassVar[bool] = False
+ 
+     def render_state(self, state: Any) -> str:
+         if state is None:
+@@ -1465,6 +1549,8 @@ class D3Strategy(ReadStrategy):
+ class SlotLMStrategy(NextTokenStrategy):
+     """Slot-readout models: one PrefixLM request per question on `slot_prompt`."""
+ 
++    # The trained slot prompt is read once, at its slot labels.
++    label_reads: ClassVar[bool] = False
+     MAX_SCORE_LEVELS = 10
+     #: The most options the checkpoint was trained to read in one question.
+     MAX_OPTIONS = 255

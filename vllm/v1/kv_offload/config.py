@@ -74,6 +74,11 @@ class OffloadingModelConfig:
     dtype: str
     # Longest request the engine accepts, in tokens. 0 when not known.
     max_model_len: int = 0
+    # What else decides the KV bytes for a given prefix beyond name and dtype:
+    # hf_overrides (e.g. a rope rescale), quantization and the checkpoint's
+    # files. Part of the storage namespace, so persisted KV computed under a
+    # different model never answers a lookup. None when not computed.
+    identity: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

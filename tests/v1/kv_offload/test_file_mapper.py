@@ -39,6 +39,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         model=OffloadingModelConfig(
             name=kwargs.get("model_name", "test-model"),
             dtype=kwargs.get("dtype", "float16"),
+            identity=kwargs.get("identity"),
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=kwargs.get("tokens_per_hash", 16),
@@ -327,3 +328,44 @@ def test_replicated_layout_run_config_tp_invariant():
     tp2 = make_mapper_from_offloading_spec(tp_size=2, world_size=2, rank=0, **shared)
     tp4 = make_mapper_from_offloading_spec(tp_size=4, world_size=4, rank=2, **shared)
     assert tp2.get_run_config() == tp4.get_run_config()
+
+
+def test_model_identity_separates_namespaces():
+    """KV persisted under one model identity never answers another's lookup."""
+    plain = make_mapper_from_offloading_spec()
+    assert "model_identity" not in plain.get_run_config()
+    a = make_mapper_from_offloading_spec(identity="aaaa")
+    b = make_mapper_from_offloading_spec(identity="bbbb")
+    assert len({plain.base_path, a.base_path, b.base_path}) == 3
+    assert a.get_run_config()["model_identity"] == "aaaa"
+
+
+def test_offload_model_identity_tracks_overrides_and_checkpoint(tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        offload_model_identity,
+    )
+
+    (tmp_path / "config.json").write_text('{"rope_type": "default"}')
+    (tmp_path / "model.safetensors.index.json").write_text("{}")
+    shard = tmp_path / "model-00001.safetensors"
+    shard.write_bytes(b"x" * 16)
+
+    def ident(**kw):
+        cfg = {"model": str(tmp_path), "hf_overrides": None, "quantization": None,
+               "revision": None} | kw
+        return offload_model_identity(SimpleNamespace(**cfg))
+
+    base = ident()
+    assert base == ident()
+    yarn = {"text_config": {"rope_parameters": {"rope_type": "yarn", "factor": 2.0}}}
+    assert ident(hf_overrides=yarn) != base
+    assert ident(quantization="modelopt_mixed") != base
+    shard.write_bytes(b"x" * 32)  # weights replaced in place
+    assert ident() != base
+    os.utime(shard, (1, 1))
+    resized = ident()
+    (tmp_path / "config.json").write_text('{"rope_type": "yarn"}')
+    assert ident() != resized

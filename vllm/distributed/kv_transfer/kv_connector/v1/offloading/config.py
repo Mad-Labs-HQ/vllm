@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
@@ -70,6 +70,36 @@ def get_sliding_window_size_in_chunks(
 
     assert issubclass(kv_cache_group.manager_cls, FullAttentionManager)
     return None
+
+
+def offload_model_identity(model_config: Any) -> str:
+    """Hash what determines a prefix's KV bytes beyond the model name and KV
+    dtype: hf_overrides, quantization, revision and, for a local checkpoint,
+    its config.json, weight index and the name/size/mtime of each weight file
+    (so requantizing or swapping weights in place gets a new namespace)."""
+    import hashlib
+    import json
+    import os
+
+    ident: dict[str, Any] = {
+        "hf_overrides": getattr(model_config, "hf_overrides", None),
+        "quantization": getattr(model_config, "quantization", None),
+        "revision": getattr(model_config, "revision", None),
+    }
+    root = getattr(model_config, "model", None)
+    if isinstance(root, str) and os.path.isdir(root):
+        files = {}
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name)
+            if name in ("config.json", "model.safetensors.index.json"):
+                with open(path, "rb") as f:
+                    files[name] = hashlib.sha256(f.read()).hexdigest()
+            elif name.endswith(".safetensors"):
+                st = os.stat(path)
+                files[name] = [st.st_size, int(st.st_mtime)]
+        ident["checkpoint"] = files
+    canonical = json.dumps(ident, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
 def build_offloading_config(
@@ -274,6 +304,7 @@ def build_offloading_config(
             name=vllm_config.model_config.model,
             dtype=str(cache_dtype).removeprefix("torch."),
             max_model_len=vllm_config.model_config.max_model_len,
+            identity=offload_model_identity(vllm_config.model_config),
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,

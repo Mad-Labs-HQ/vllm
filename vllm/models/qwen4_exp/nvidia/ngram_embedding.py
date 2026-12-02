@@ -83,7 +83,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
             for name, (_, host) in self._planes.items()
         }
-        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
+        vllm_config = get_current_vllm_config()
+        self._dummy = vllm_config.load_config.load_format == "dummy"
+        engram_config = vllm_config.engram_config
+        self._table_file = (
+            engram_config.disk_offload_file if engram_config is not None else None
+        )
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
         self._bound = False
@@ -131,6 +136,9 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 raise ValueError(
                     f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
                 )
+            if self._table_file is not None:
+                self._sources[name] = self._bind_table_file(name, shards)
+                continue
             fds, bases = torch.zeros(2, len(shards)).long()
             for index, shard in shards.items():
                 # The loader hands over mmap views, so find their files here.
@@ -146,6 +154,48 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             self._sources[name] = (fds, bases)
         self._shards.clear()
         self._bound = True
+
+    def _bind_table_file(
+        self, name: str, shards: dict[int, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Serve every shard of one plane from the raw table file.
+
+        Shard `i` holds rows `[i * shard_size, ...)`, which sit at
+        `i * shard_size * row_bytes` in a row-major table.
+        """
+        path = self._table_file
+        assert path is not None
+        if len(self._shards) != 1:
+            raise ValueError(
+                "disk_offload_file holds one table; this embedding stores "
+                f"{len(self._shards)} planes ({', '.join(self._shards)})"
+            )
+        if sorted(shards) != list(range(len(shards))):
+            raise ValueError(f"PLE {name} shards are not 0..{len(shards) - 1}")
+        row_bytes = {shard.shape[1] for shard in shards.values()}
+        if len(row_bytes) != 1:
+            raise ValueError(f"PLE {name} shards differ in row size: {row_bytes}")
+        (row_bytes,) = row_bytes
+        expected = self.org_vocab_size * row_bytes
+        size = os.path.getsize(path)
+        if size != expected:
+            raise ValueError(
+                f"PLE table file {path} has {size} bytes; {self.org_vocab_size} "
+                f"rows of {row_bytes} bytes take {expected}"
+            )
+        if path not in self._fds:
+            self._fds[path] = os.open(path, os.O_RDONLY)
+        fds = torch.full((len(shards),), self._fds[path], dtype=torch.long)
+        bases = torch.arange(len(shards), dtype=torch.long) * (
+            self._shard_size * row_bytes
+        )
+        logger.info(
+            "PLE disk offload: %s rows of %s bytes from %s (not the checkpoint)",
+            self.org_vocab_size,
+            row_bytes,
+            path,
+        )
+        return fds, bases
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]

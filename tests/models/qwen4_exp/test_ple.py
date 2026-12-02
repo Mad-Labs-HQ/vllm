@@ -1250,6 +1250,7 @@ def _make_ple_from_checkpoint(
     dp_shared_memory: bool = False,
     device: str = "cpu",
     load: bool = True,
+    disk_offload_file: str | None = None,
 ) -> Qwen4ExpNGramEmbedding:
     """Build a two-head PLE embedding and load `path` through file-backed views.
 
@@ -1267,6 +1268,7 @@ def _make_ple_from_checkpoint(
             disk_offload=disk_offload,
             cpu_offload=cpu_offload,
             dp_shared_memory=dp_shared_memory,
+            disk_offload_file=disk_offload_file,
         ),
     )
     monkeypatch.setattr(
@@ -1560,6 +1562,76 @@ def test_disk_offload_fails_closed_on_truncation_and_reload(
         embedding.stage_rows(4)
     with pytest.raises(RuntimeError, match="does not support weight reload"):
         module.load_weights([("ngram_embedding.shard_0.weight", torch.zeros(6, 32))])
+
+
+def _write_raw_table(checkpoint: Path, table: Path) -> None:
+    """Write the checkpoint's rows back to back, as an SSD-Stream overlay does."""
+    with safe_open(checkpoint, framework="pt") as source:
+        shards = sorted(
+            (int(name.split("shard_")[1].split(".")[0]), name)
+            for name in source.keys()  # noqa: SIM118
+            if ".shard_" in name
+        )
+        rows = [source.get_tensor(name).view(torch.uint8) for _, name in shards]
+    table.write_bytes(torch.cat(rows).numpy().tobytes())
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "fp8"])
+def test_disk_offload_file_serves_rows_from_a_raw_table(
+    monkeypatch, tmp_path, fmt
+) -> None:
+    """`disk_offload_file` stages the same rows as the checkpoint, read from
+    the table file: the checkpoint can go away after loading."""
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, fmt)
+    table = tmp_path / "layer-0.bin"
+    _write_raw_table(path, table)
+    from_checkpoint = _make_ple_from_checkpoint(
+        monkeypatch, path, fmt, disk_offload=True
+    ).ngram_embedding
+    from_table = _make_ple_from_checkpoint(
+        monkeypatch, path, fmt, disk_offload=True, disk_offload_file=str(table)
+    ).ngram_embedding
+    assert from_table.weight.numel() == 0
+    assert list(from_table._fds) == [str(table)]
+    os.truncate(path, 0)
+    ids = torch.tensor([[0, 23], [5, 6], [12, 17], [23, 11]])
+    for embedding in (from_checkpoint, from_table):
+        embedding.copy_ids_to_host(ids)
+    from_table.stage_rows(4)
+    with pytest.raises(ValueError, match="truncated at offset"):
+        from_checkpoint.stage_rows(4)
+    rows = from_table.staged_rows(4).view(torch.uint8).reshape(4, 2, -1)
+    expected = torch.frombuffer(bytearray(table.read_bytes()), dtype=torch.uint8)
+    expected = expected.reshape(24, -1)[ids]
+    assert torch.equal(rows, expected)
+
+
+def test_disk_offload_file_rejects_a_table_of_the_wrong_size(
+    monkeypatch, tmp_path
+) -> None:
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = tmp_path / "layer-0.bin"
+    _write_raw_table(path, table)
+    os.truncate(table, table.stat().st_size - 64)
+    with pytest.raises(ValueError, match="rows of 64 bytes take"):
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=True, disk_offload_file=str(table)
+        )
+
+
+def test_disk_offload_file_rejects_nvfp4_and_needs_disk_offload(
+    monkeypatch, tmp_path
+) -> None:
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "nvfp4")
+    with pytest.raises(ValueError, match="holds one table"):
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "nvfp4", disk_offload=True, disk_offload_file=str(path)
+        )
+    with pytest.raises(ValueError, match="requires disk_offload=True"):
+        EngramConfig(disk_offload_file=str(path))
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])

@@ -52,6 +52,13 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
+    disk_offload_file: str | None = None
+    """With disk_offload: read the PLE rows from this raw row-major table file
+    (the rows of every checkpoint shard back to back, as stored, no header)
+    instead of from the checkpoint files. Lets a checkpoint on network storage
+    serve its table from a copy on local NVMe, e.g. an SGLang SSD-Stream
+    overlay's `ple/layer-0.bin`. The file must be exactly rows x row bytes."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
@@ -128,6 +135,8 @@ class EngramConfig:
                 "peer_group_thp_dir requires peer_group_size, cpu_offload and "
                 "peer_group_transport='rdma'"
             )
+        if self.disk_offload_file is not None and not self.disk_offload:
+            raise ValueError("disk_offload_file requires disk_offload=True")
         if (self.peer_group_size > 0) != (self.peer_group_store is not None):
             raise ValueError(
                 "peer_group_size and peer_group_store must be set together"
